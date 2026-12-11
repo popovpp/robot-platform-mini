@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Карта площадки</title>
+  <style>
+    body { margin: 0; background: #10140f; color: #e7efe4; font: 16px sans-serif; }
+    #caption { padding: 12px 16px; }
+    canvas { display: block; margin: 0 16px 16px; background: #1b241c; max-width: calc(100vw - 32px); height: auto; }
+  </style>
+</head>
+<body>
+  <div id="caption">motion_state=… latch=… lidar_status=…</div>
+  <canvas id="view" width="720" height="512"></canvas>
+  <script>
+    const worldUrl = "/api/v1/simulation/world";
+    const stateUrl = "/api/v1/robots/inspection_robot_01/state";
+    const caption = document.getElementById("caption");
+    const canvas = document.getElementById("view");
+    const pen = canvas.getContext("2d");
+    const trail = [];
+    const margin = 28;
+
+    function sx(world, x) {
+      return margin + (x / world.width_m) * (canvas.width - margin * 2);
+    }
+
+    function sy(world, y) {
+      const span = canvas.height - margin * 2;
+      return margin + ((world.height_m - y) / world.height_m) * span;
+    }
+
+    function rect(world, bounds) {
+      const x0 = sx(world, bounds.x_min);
+      const y0 = sy(world, bounds.y_max);
+      const x1 = sx(world, bounds.x_max);
+      const y1 = sy(world, bounds.y_min);
+      return [x0, y0, x1 - x0, y1 - y0];
+    }
+
+    function draw(world, state) {
+      pen.clearRect(0, 0, canvas.width, canvas.height);
+      pen.strokeStyle = "#d5e2d4";
+      pen.strokeRect(sx(world, 0), sy(world, world.height_m), sx(world, world.width_m) - sx(world, 0), sy(world, 0) - sy(world, world.height_m));
+      pen.fillStyle = "#5c6560";
+      for (const item of world.obstacles) {
+        pen.fillRect(...rect(world, item.bounds));
+      }
+      pen.strokeStyle = "#c46b4a";
+      for (const item of world.restricted_zones) {
+        pen.strokeRect(...rect(world, item.bounds));
+      }
+      pen.fillStyle = "#f2d16b";
+      pen.font = "14px sans-serif";
+      for (const item of world.waypoints) {
+        const x = sx(world, item.x);
+        const y = sy(world, item.y);
+        pen.beginPath();
+        pen.arc(x, y, 4, 0, Math.PI * 2);
+        pen.fill();
+        pen.fillText(item.name, x + 6, y - 6);
+      }
+      trail.push({ x: state.pose.x, y: state.pose.y });
+      if (trail.length > 50) {
+        trail.shift();
+      }
+      pen.strokeStyle = "#8fd18a";
+      pen.beginPath();
+      trail.forEach((point, index) => {
+        const x = sx(world, point.x);
+        const y = sy(world, point.y);
+        if (index === 0) {
+          pen.moveTo(x, y);
+        } else {
+          pen.lineTo(x, y);
+        }
+      });
+      pen.stroke();
+      const radius = (world.robot_radius_m / world.width_m) * (canvas.width - margin * 2);
+      pen.fillStyle = "#3f8f4a";
+      pen.beginPath();
+      pen.arc(sx(world, state.pose.x), sy(world, state.pose.y), Math.max(radius, 3), 0, Math.PI * 2);
+      pen.fill();
+      const latch = state.latched ? "true" : "false";
+      caption.textContent = "motion_state=" + state.motion_state + " latch=" + latch + " lidar_status=" + state.lidar_status;
+    }
+
+    async function refresh() {
+      const worldResponse = await fetch(worldUrl);
+      const stateResponse = await fetch(stateUrl);
+      if (!worldResponse.ok || !stateResponse.ok) {
+        return;
+      }
+      draw(await worldResponse.json(), await stateResponse.json());
+    }
+
+    refresh();
+    setInterval(refresh, 100);
+  </script>
+</body>
+</html>

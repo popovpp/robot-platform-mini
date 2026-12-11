@@ -1,0 +1,6 @@
+resolution_m: 0.25
+safety_margin_m: 0.10
+position_tolerance_m: 0.10
+angular_kp: 2.0
+goal_slowdown_m: 0.5
+timeout_simulation_s: 180

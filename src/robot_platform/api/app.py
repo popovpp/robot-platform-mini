@@ -1,0 +1,571 @@
+"""Маршруты профиля core. Все они вызывают Application или его площадку."""
+
+from __future__ import annotations
+
+import asyncio
+import resource
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+
+from robot_platform.api.drive import (
+    manual_step,
+    release_waiting_tick,
+    run_pacing,
+    simulation_view,
+    start_pacing,
+)
+from robot_platform.api.errors import (
+    ApiError,
+    bind_request_id,
+    current_request_id,
+    error_body,
+    from_domain,
+)
+from robot_platform.api.report import build_report
+from robot_platform.api.schemas import (
+    API_ERRORS,
+    AgentCommand,
+    CommandBody,
+    FaultBody,
+    FaultRequest,
+    HealthBody,
+    MetricsBody,
+    NavigationAccepted,
+    NavigationRequest,
+    PoseBody,
+    RobotStateBody,
+    SafetyResetBody,
+    SensorsBody,
+    SimulationStateBody,
+    StopBody,
+    TaskBody,
+    VelocityBody,
+    WorldBody,
+)
+from robot_platform.application.logging import log_json
+from robot_platform.composition import ManualStack
+from robot_platform.domain.errors import DomainError
+from robot_platform.domain.geometry import Pose
+from robot_platform.domain.task import Task, TaskStatus
+
+_MAP = Path(__file__).resolve().parent / "static" / "map.html"
+_ROBOT = "inspection_robot_01"
+
+
+@dataclass
+class ApiRuntime:
+    """Состояние HTTP-процесса: стек, готовность и лаг цикла."""
+
+    stack: ManualStack
+    shutdown_budget_s: float
+    map_path: Path
+    ready: bool = False
+    accepting: bool = True
+    event_loop_lag_s: float = 0.0
+
+
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    """Ставит request_id и отклоняет запросы после начала остановки."""
+
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        """Проводит запрос или возвращает 503, если процесс уже останавливается."""
+        bind_request_id(request.headers.get("x-request-id"))
+        runtime = _runtime(request)
+        if not runtime.accepting:
+            return JSONResponse(
+                status_code=503,
+                content=error_body("SHUTTING_DOWN", "Процесс останавливается."),
+            )
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = current_request_id()
+        return response
+
+
+def create_app(
+    stack: ManualStack,
+    *,
+    shutdown_budget_s: float = 10,
+    map_path: Path | None = None,
+) -> FastAPI:
+    """Собирает API вокруг уже созданного стека и вооружает внешние часы."""
+    stack.gate.arm()
+    runtime = ApiRuntime(
+        stack=stack,
+        shutdown_budget_s=shutdown_budget_s,
+        map_path=_MAP if map_path is None else map_path,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        """Подключает робота и гасит движение при остановке сервера."""
+        app.state.runtime = runtime
+        runtime.accepting = True
+        await stack.adapter.connect()
+        runtime.ready = True
+        stop = asyncio.Event()
+        pace_task = asyncio.create_task(run_pacing(stack, stop))
+        try:
+            yield
+        finally:
+            runtime.accepting = False
+            runtime.ready = False
+            stack.gate.pacing = False
+            stop.set()
+            await _stop_drive(runtime)
+            stack.gate.wake_all()
+            if not pace_task.done():
+                pace_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await pace_task
+
+    app = FastAPI(
+        title="Robot Platform",
+        version="0.1.0",
+        description=(
+            "Профиль core: симулятор, Safety, задачи и read-only карта. "
+            "Спецификация собрана из моделей этого процесса."
+        ),
+        lifespan=lifespan,
+    )
+    app.state.runtime = runtime
+    app.add_middleware(RequestIdMiddleware)
+    app.include_router(_router())
+    _install_handlers(app)
+    return app
+
+
+def _router() -> APIRouter:
+    """Собирает маршруты §13 и страницу карты."""
+    router = APIRouter(responses=API_ERRORS)
+
+    @router.get("/api/v1/health", response_model=HealthBody, tags=["health"])
+    def health() -> HealthBody:
+        """Сообщает, что процесс жив."""
+        return HealthBody(status="ok")
+
+    @router.get("/api/v1/health/ready", response_model=HealthBody, tags=["health"])
+    def ready(request: Request) -> HealthBody:
+        """Готовность профиля. Файл карты на неё не влияет."""
+        if not _runtime(request).ready:
+            raise ApiError(503, "NOT_READY", "Профиль ещё не собран.")
+        return HealthBody(status="ready")
+
+    @router.get(
+        "/api/v1/robots/{robot_id}/state",
+        response_model=RobotStateBody,
+        tags=["robot"],
+    )
+    def robot_state(robot_id: str, request: Request) -> RobotStateBody:
+        """Возвращает снимок робота, latch и статус LiDAR."""
+        stack = _require_robot(request, robot_id)
+        state = stack.simulator.snapshot()
+        return RobotStateBody(
+            robot_id=state.robot_id,
+            pose=PoseBody(x=state.pose.x, y=state.pose.y, theta=state.pose.theta),
+            velocity=VelocityBody(
+                linear=state.velocity.linear, angular=state.velocity.angular
+            ),
+            connected=state.connected,
+            motion_state=state.motion_state.value,
+            emergency_stopped=state.emergency_stopped,
+            safety_reason=state.safety_reason,
+            active_task_id=state.active_task_id,
+            active_command_id=state.active_command_id,
+            battery_percent=state.battery_percent,
+            simulation_timestamp=state.simulation_timestamp,
+            wall_timestamp=state.wall_timestamp,
+            latched=stack.safety.latched,
+            lidar_status=stack.simulator.lidar().status.value,
+        )
+
+    @router.get(
+        "/api/v1/robots/{robot_id}/sensors",
+        response_model=SensorsBody,
+        tags=["robot"],
+    )
+    def robot_sensors(robot_id: str, request: Request) -> SensorsBody:
+        """Возвращает последнее показание LiDAR и батареи."""
+        stack = _require_robot(request, robot_id)
+        return SensorsBody(
+            lidar=stack.simulator.lidar(), battery=stack.simulator.battery()
+        )
+
+    @router.post(
+        "/api/v1/robots/{robot_id}/navigation",
+        response_model=NavigationAccepted,
+        status_code=202,
+        tags=["robot"],
+    )
+    async def navigate(
+        robot_id: str, body: NavigationRequest, request: Request
+    ) -> NavigationAccepted:
+        """Принимает одну цель и не ждёт приезда."""
+        stack = _require_robot(request, robot_id)
+        if (body.target_waypoint_id is None) == (body.target_pose is None):
+            raise ApiError(400, "BAD_REQUEST", "Нужна ровно одна цель.")
+        pose = None
+        if body.target_pose is not None:
+            pose = Pose(
+                x=body.target_pose.x,
+                y=body.target_pose.y,
+                theta=body.target_pose.theta,
+            )
+        task, command_id = await stack.application.open_navigation(
+            waypoint_id=body.target_waypoint_id,
+            pose=pose,
+            request_id=_request_uuid(),
+        )
+        return NavigationAccepted(task_id=task.task_id, command_id=command_id)
+
+    @router.post(
+        "/api/v1/robots/{robot_id}/stop",
+        response_model=StopBody,
+        tags=["robot"],
+    )
+    async def stop(robot_id: str, request: Request) -> StopBody:
+        """Ставит latch до шины событий и подтверждает нулевую скорость."""
+        stack = _require_robot(request, robot_id)
+        result = await stack.application.emergency_stop()
+        await release_waiting_tick(stack)
+        return StopBody(
+            stop_requested=result.stop_requested,
+            stop_confirmed=result.stop_confirmed,
+            emergency_latched=result.emergency_latched,
+            simulation_timestamp=result.simulation_timestamp,
+            error_code=result.error_code,
+        )
+
+    @router.post(
+        "/api/v1/robots/{robot_id}/safety/reset",
+        response_model=SafetyResetBody,
+        tags=["robot"],
+    )
+    def safety_reset(robot_id: str, request: Request) -> SafetyResetBody:
+        """Снимает latch, если связь, датчик, скорость и корпус позволяют."""
+        stack = _require_robot(request, robot_id)
+        stack.application.reset()
+        state = stack.simulator.snapshot()
+        return SafetyResetBody(
+            latched=stack.safety.latched, motion_state=state.motion_state.value
+        )
+
+    @router.post(
+        "/api/v1/agent/command",
+        response_model=CommandBody,
+        tags=["agent"],
+    )
+    async def agent_command(
+        body: AgentCommand, request: Request, response: Response
+    ) -> CommandBody:
+        """Принимает план. ACTION получает 202, вопрос и UNKNOWN — 200."""
+        if body.plan is None:
+            raise ApiError(
+                503, "PLANNER_UNAVAILABLE", "В профиле core нет планировщика."
+            )
+        accepted = await _runtime(request).stack.application.open_command(
+            body.plan,
+            description=body.text,
+            request_id=_request_uuid(),
+        )
+        response.status_code = 200 if accepted.task is None else 202
+        task_id = None if accepted.task is None else accepted.task.task_id
+        return CommandBody(
+            task_id=task_id,
+            intent=accepted.intent,
+            clarification_question=accepted.clarification_question,
+        )
+
+    @router.get("/api/v1/tasks/{task_id}", response_model=TaskBody, tags=["tasks"])
+    def read_task(task_id: UUID, request: Request) -> TaskBody:
+        """Возвращает задачу и шаблонный отчёт."""
+        return _task_view(_require_task(request, task_id))
+
+    @router.post(
+        "/api/v1/tasks/{task_id}/cancel",
+        response_model=TaskBody,
+        tags=["tasks"],
+    )
+    async def cancel_task(task_id: UUID, request: Request) -> TaskBody:
+        """Просит отмену. Повтор терминальной задачи результат не меняет."""
+        stack = _runtime(request).stack
+        task = _require_task(request, task_id)
+        current = stack.application.task
+        if current is not None and current.task_id == task.task_id:
+            await stack.application.cancel_current_task()
+        return _task_view(task)
+
+    @router.post(
+        "/api/v1/simulation/start",
+        response_model=SimulationStateBody,
+        tags=["simulation"],
+    )
+    def simulation_start(request: Request) -> SimulationStateBody:
+        """Включает pacing в fast и realtime. manual по-прежнему ждёт step."""
+        stack = _runtime(request).stack
+        start_pacing(stack)
+        return simulation_view(stack)
+
+    @router.post(
+        "/api/v1/simulation/pause",
+        response_model=SimulationStateBody,
+        tags=["simulation"],
+    )
+    def simulation_pause(request: Request) -> SimulationStateBody:
+        """Замораживает время и позу и не завершает задачу."""
+        stack = _runtime(request).stack
+        stack.adapter.pause()
+        return simulation_view(stack)
+
+    @router.post(
+        "/api/v1/simulation/step",
+        response_model=SimulationStateBody,
+        tags=["simulation"],
+    )
+    async def simulation_step(request: Request) -> SimulationStateBody:
+        """Делает один tick manual. Это тот же tick, которого ждёт навигация."""
+        stack = _runtime(request).stack
+        await manual_step(stack)
+        await _sample_lag(_runtime(request))
+        return simulation_view(stack)
+
+    @router.post(
+        "/api/v1/simulation/reset",
+        response_model=SimulationStateBody,
+        tags=["simulation"],
+    )
+    def simulation_reset(request: Request) -> SimulationStateBody:
+        """Сбрасывает площадку без активной задачи и без снятия latch."""
+        stack = _runtime(request).stack
+        stack.application.reset_simulation()
+        return simulation_view(stack)
+
+    @router.get(
+        "/api/v1/simulation/state",
+        response_model=SimulationStateBody,
+        tags=["simulation"],
+    )
+    def simulation_state(request: Request) -> SimulationStateBody:
+        """Возвращает режим, tick, время и паузу."""
+        return simulation_view(_runtime(request).stack)
+
+    @router.get(
+        "/api/v1/simulation/world",
+        response_model=WorldBody,
+        tags=["simulation"],
+    )
+    def simulation_world(request: Request) -> WorldBody:
+        """Отдаёт геометрию загруженного мира и радиус робота."""
+        stack = _runtime(request).stack
+        world = stack.world
+        return WorldBody(
+            world_id=world.world_id,
+            name=world.name,
+            width_m=world.width_m,
+            height_m=world.height_m,
+            base_waypoint_id=world.base_waypoint_id,
+            obstacles=world.obstacles,
+            restricted_zones=world.restricted_zones,
+            waypoints=world.waypoints,
+            areas=world.areas,
+            robot_radius_m=stack.simulator.config.robot_radius_m,
+        )
+
+    @router.post(
+        "/api/v1/simulation/faults",
+        response_model=FaultBody,
+        tags=["simulation"],
+    )
+    def simulation_fault(body: FaultRequest, request: Request) -> FaultBody:
+        """Включает или снимает отказ датчика."""
+        stack = _runtime(request).stack
+        stack.adapter.set_sensor_fault(body.sensor_id, body.fault_type, body.enabled)
+        return FaultBody(
+            sensor_id=body.sensor_id,
+            fault_type=body.fault_type,
+            enabled=body.enabled,
+        )
+
+    @router.get("/api/v1/metrics", response_model=MetricsBody, tags=["metrics"])
+    def metrics(request: Request) -> MetricsBody:
+        """Снимок метрик процесса. Время inference в core пустое."""
+        runtime = _runtime(request)
+        stack = runtime.stack
+        current = stack.application.task
+        active = None
+        if current is not None and current.status not in {
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            active = current.task_id
+        rss_bytes, cpu_time_s = _process_usage()
+        return MetricsBody(
+            active_task_id=active,
+            latched=stack.safety.latched,
+            simulation_time=stack.simulator.simulation_time,
+            last_tick_duration_s=stack.adapter.last_tick_duration_s,
+            event_loop_lag_s=runtime.event_loop_lag_s,
+            event_queue_length=len(stack.bus),
+            inference_s=None,
+            rss_bytes=rss_bytes,
+            cpu_time_s=cpu_time_s,
+        )
+
+    @router.get("/map", include_in_schema=False)
+    def map_page(request: Request) -> FileResponse:
+        """Отдаёт read-only карту. Это не панель управления."""
+        path = _runtime(request).map_path
+        if not path.is_file():
+            raise ApiError(404, "NOT_FOUND", "Страница карты не найдена.")
+        return FileResponse(path, media_type="text/html; charset=utf-8")
+
+    return router
+
+
+def _install_handlers(app: FastAPI) -> None:
+    """Переводит исключения в одно тело ошибки без traceback."""
+
+    @app.exception_handler(ApiError)
+    async def api_error(_request: Request, exc: ApiError) -> JSONResponse:
+        """Отдаёт заранее выбранный статус и код."""
+        return JSONResponse(
+            status_code=exc.status,
+            content=error_body(exc.code, exc.message, exc.details),
+        )
+
+    @app.exception_handler(DomainError)
+    async def domain_error(_request: Request, exc: DomainError) -> JSONResponse:
+        """Переводит предметную ошибку в статус маршрута."""
+        mapped = from_domain(exc)
+        return JSONResponse(
+            status_code=mapped.status,
+            content=error_body(mapped.code, mapped.message, mapped.details),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        """Схема запроса не сошлась."""
+        return JSONResponse(
+            status_code=422,
+            content=error_body("VALIDATION", "Схема запроса неверна.", _issues(exc)),
+        )
+
+    @app.exception_handler(ValidationError)
+    async def model_validation(_request: Request, exc: ValidationError) -> JSONResponse:
+        """План или цель не прошли модель."""
+        return JSONResponse(
+            status_code=422,
+            content=error_body("VALIDATION", "Схема запроса неверна.", _issues(exc)),
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(
+        _request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        """Чужой путь и прочие статусы Starlette получают то же тело."""
+        code = "NOT_FOUND" if exc.status_code == 404 else "BAD_REQUEST"
+        message = exc.detail if isinstance(exc.detail, str) else "Запрос отклонён."
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=error_body(code, message),
+        )
+
+    @app.exception_handler(Exception)
+    async def internal(_request: Request, exc: Exception) -> JSONResponse:
+        """Прячет traceback. В журнал уходит только тип ошибки."""
+        log_json("api", "internal error", error=type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content=error_body("INTERNAL", "Внутренняя ошибка."),
+        )
+
+
+def _runtime(request: Request) -> ApiRuntime:
+    """Достаёт состояние процесса из приложения."""
+    runtime = request.app.state.runtime
+    if not isinstance(runtime, ApiRuntime):
+        raise ApiError(500, "INTERNAL", "Внутренняя ошибка.")
+    return runtime
+
+
+def _require_robot(request: Request, robot_id: str) -> ManualStack:
+    """Проверяет единственного робота среза."""
+    stack = _runtime(request).stack
+    if robot_id != stack.simulator.snapshot().robot_id:
+        raise ApiError(404, "NOT_FOUND", "Неизвестный робот.")
+    return stack
+
+
+def _require_task(request: Request, task_id: UUID) -> Task:
+    """Находит задачу или сообщает, что её нет."""
+    task = _runtime(request).stack.application.get_task(task_id)
+    if task is None:
+        raise ApiError(404, "NOT_FOUND", "Неизвестная задача.")
+    return task
+
+
+def _task_view(task: Task) -> TaskBody:
+    """Добавляет к задаче отчёт, не меняя саму задачу."""
+    payload = task.model_dump(mode="json")
+    payload["report"] = build_report(task).model_dump(mode="json")
+    return TaskBody.model_validate(payload)
+
+
+def _request_uuid() -> UUID | None:
+    """Возвращает UUID запроса, если он уже лежит в контексте."""
+    try:
+        return UUID(current_request_id())
+    except ValueError:
+        return None
+
+
+def _issues(exc: ValidationError | RequestValidationError) -> dict[str, Any]:
+    """Оставляет из ошибки схемы только место и текст."""
+    errors = []
+    for item in exc.errors():
+        location = ".".join(str(part) for part in item.get("loc", ()))
+        errors.append({"loc": location, "msg": str(item.get("msg", ""))})
+    return {"errors": errors}
+
+
+async def _sample_lag(runtime: ApiRuntime) -> None:
+    """Измеряет, как скоро цикл вернулся после уступки."""
+    started = asyncio.get_running_loop().time()
+    await asyncio.sleep(0)
+    runtime.event_loop_lag_s = asyncio.get_running_loop().time() - started
+
+
+async def _stop_drive(runtime: ApiRuntime) -> None:
+    """Останавливает робота и дожидается фоновой задачи в бюджете shutdown."""
+    await runtime.stack.application.emergency_stop()
+    drive = runtime.stack.application.drive
+    if drive is None or drive.done():
+        return
+    drive.cancel()
+    with suppress(asyncio.CancelledError, TimeoutError):
+        await asyncio.wait_for(drive, runtime.shutdown_budget_s)
+
+
+def _process_usage() -> tuple[int, float]:
+    """Читает RSS и процессорное время через стандартную библиотеку."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    rss = usage.ru_maxrss
+    if sys.platform == "linux":
+        rss *= 1024
+    return int(rss), usage.ru_utime + usage.ru_stime

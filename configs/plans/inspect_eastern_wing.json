@@ -1,0 +1,8 @@
+{
+  "intent": "ACTION",
+  "actions": [
+    {"skill": "inspect_area", "parameters": {"area_id": "eastern_wing"}},
+    {"skill": "return_to_base", "parameters": {}}
+  ],
+  "clarification_question": null
+}

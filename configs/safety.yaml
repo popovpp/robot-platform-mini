@@ -1,0 +1,5 @@
+lidar_max_age_simulation_s: 0.15
+safety_margin_m: 0.10
+minimum_clearance_m: 0.10
+velocity_watchdog_s: 0.20
+battery_low_percent: 20

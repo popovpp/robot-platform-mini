@@ -1,0 +1,39 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+.env
+
+# Model weights stay out of git; models/README.md explains where to put them.
+models/**/*.gguf
+models/**/*.onnx
+models/**/*.onnx.json
+models/**/README.md
+!models/README.md
+
+# Keep the directories, ignore their contents.
+logs/*
+!logs/.gitkeep
+results/*
+!results/.gitkeep
+
+*.wav
+*.mp3
+# Test audio fixtures stay tracked.
+!tests/fixtures/audio/*.wav
+!tests/fixtures/audio/**/*.wav
+
+.idea/
+.vscode/
+.DS_Store

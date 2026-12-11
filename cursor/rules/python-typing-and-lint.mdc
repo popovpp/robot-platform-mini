@@ -1,0 +1,62 @@
+---
+alwaysApply: true
+---
+
+---
+description: Python typing (mypy/ty), Ruff, and quality gates from pyproject.toml
+alwaysApply: true
+---
+
+# Python: типизация и линтеры
+
+Источник истины: `pyproject.toml`, `.pre-commit-config.yaml`.
+
+## Перед завершением задачи
+
+Если менялся Python-код в `apps/`, `utils/`, `config/` (не только `tests/`):
+
+1. `uv run ruff check . --fix`
+2. `uv run ruff format .`
+3. `uv run mypy .`
+
+Не считать задачу готовой, пока эти команды не проходят (или явно не объяснить, почему исключение).
+
+## Mypy (основной type checker для Django)
+
+- Конфиг: `[tool.mypy]` + `django-stubs` plugin, `django_settings_module = "config.settings"`.
+- `disallow_untyped_defs = true` — у всех новых/изменённых функций и методов нужны аннотации параметров и возвращаемого типа.
+- `disallow_any_generics = true` — `list`, `dict`, `Callable` только с параметрами: `list[str]`, `dict[str, Any]`.
+- `no_implicit_optional = true` — `None` только через `X | None` или `Optional[X]`.
+- Mypy **не проверяет** `migrations/` и `tests/` (exclude) — но новый код в `apps/` должен быть типизирован.
+- Django:
+  - в `admin.py` — `from __future__ import annotations` (избегать runtime `Field[...]`).
+  - для FK в admin/tests — `ForeignKey`, не `Field`.
+  - для django-stubs предпочитать `relation.pk`, не `relation_id`, где плагин это требует.
+  - `apps.core.models`: учитывать override `django-manager-missing` или явные `objects: ClassVar[...]`.
+
+## ty (быстрая проверка, без django-stubs)
+
+- `uv run ty check .` — **без** mypy django plugin.
+- Код должен проходить и mypy, и ty: при расхождении — `cast(...)`, узкие типы, `from __future__ import annotations`, не отключать проверки без причины.
+- Не полагаться на ty для Django ORM-магии (`.pk` на FK, менеджеры) — ориентир по Django — mypy + django-stubs.
+
+## Ruff
+
+- `line-length = 120`, `target-version = "py312"`.
+- Соблюдать isort: first-party `apps`, `utils`, `config`.
+- Учитывать `ASYNC` — не блокировать event loop (`asyncio.to_thread` для sync I/O).
+- Не добавлять `# noqa` / `# type: ignore` без необходимости; если добавляешь — минимальная область и комментарий «почему».
+
+## Стиль изменений
+
+- `from __future__ import annotations` в новых модулях с тяжёлыми аннотациями/Django.
+- Избегать `Any`; если нужен — локально и с комментарием.
+- Публичные API: явные типы возврата; внутренние хелперы тоже типизировать (`disallow_untyped_defs`).
+
+## Запрещено без явной просьбы пользователя
+
+- Ослаблять `[tool.mypy]` / `[tool.ruff]` в `pyproject.toml`.
+- Массовые `type: ignore` вместо исправления типов.
+
+## Обязательно писать докстринги ко всем указанным объектам
+Для всех функций, методов, классов и модулей, включая хелперы с именами начинающимися на _* обязательно должны быть написаны докстринги на русском языке.

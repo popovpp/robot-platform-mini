@@ -1,0 +1,39 @@
+{
+  "world_id": "construction_site",
+  "name": "Construction site",
+  "width_m": 30,
+  "height_m": 20,
+  "base_waypoint_id": "base",
+  "obstacles": [
+    {
+      "obstacle_id": "central_block",
+      "name": "Central block",
+      "bounds": {"x_min": 10, "y_min": 6, "x_max": 16, "y_max": 14}
+    }
+  ],
+  "restricted_zones": [
+    {
+      "zone_id": "north_yard",
+      "name": "North yard",
+      "bounds": {"x_min": 0, "y_min": 16, "x_max": 4, "y_max": 20}
+    }
+  ],
+  "waypoints": [
+    {"waypoint_id": "base", "name": "Base", "x": 2, "y": 2},
+    {"waypoint_id": "eastern_entrance", "name": "Eastern entrance", "x": 20, "y": 10},
+    {"waypoint_id": "eastern_waypoint_1", "name": "Eastern waypoint 1", "x": 24, "y": 6},
+    {"waypoint_id": "eastern_waypoint_2", "name": "Eastern waypoint 2", "x": 26, "y": 12},
+    {"waypoint_id": "eastern_waypoint_3", "name": "Eastern waypoint 3", "x": 24, "y": 16}
+  ],
+  "areas": [
+    {
+      "area_id": "eastern_wing",
+      "waypoint_ids": [
+        "eastern_entrance",
+        "eastern_waypoint_1",
+        "eastern_waypoint_2",
+        "eastern_waypoint_3"
+      ]
+    }
+  ]
+}
