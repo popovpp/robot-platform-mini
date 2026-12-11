@@ -57,6 +57,7 @@ class _Session:
     previous: Pose
     held: bool
     waypoint_id: str
+    regrant: bool = False
 
 
 class NavigationService:
@@ -216,6 +217,7 @@ class NavigationService:
             if lidar_failure is not None:
                 current = await self._robot.get_state()
                 return await self._finish_denied(session, current, lidar_failure)
+            self._restore_lease(session)
             controller = session.controller
             if controller is None:
                 return await self._finish_denied(session, current, "NO_PATH")
@@ -339,6 +341,19 @@ class NavigationService:
     def _route_blocked(self, cells: list[tuple[int, int]]) -> bool:
         """Истина, если клетка маршрута в запрете или в запасе корпуса."""
         return any(self.grid.blocked.get(cell, True) for cell in cells)
+
+    def confirm_motion(self) -> None:
+        """Помечает текущий проезд: после resume право вернётся тому же command_id."""
+        for session in self._sessions.values():
+            if session.result is None and session.status is NavigationStatus.ACTIVE:
+                session.regrant = True
+
+    def _restore_lease(self, session: _Session) -> None:
+        """Заново выдаёт право помеченному проезду и снимает пометку."""
+        if not session.regrant:
+            return
+        self._lease.grant(session.command_id)
+        session.regrant = False
 
     def _session(self, command_id: UUID) -> _Session:
         """Находит проезд или сообщает, что такой команды нет."""

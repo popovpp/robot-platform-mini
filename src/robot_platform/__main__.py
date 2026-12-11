@@ -19,11 +19,12 @@ _UNIMPLEMENTED = {
 }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, mode: str | None = None) -> int:
     """Загружает конфигурацию и для core ведёт план до терминальной задачи.
 
     Успешный core возвращает 0. Неуспешная задача возвращает 1.
     Профили text и voice возвращают 2: они ещё не реализованы.
+    mode подменяет режим часов из simulator.yaml. Командная строка его не задаёт.
     """
     parser = argparse.ArgumentParser(prog="robot_platform")
     parser.add_argument("--config", required=True, type=Path)
@@ -43,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config_path = args.config.expanduser().resolve()
     repo_root = config_path.parent.parent
-    stack = build_manual_stack(repo_root, runtime.config)
+    stack = build_manual_stack(repo_root, runtime.config, mode=mode)
     if args.plan is not None or args.fail_lidar_after is not None:
         plan_path = (
             args.plan or repo_root / "configs" / "plans" / "inspect_eastern_wing.json"

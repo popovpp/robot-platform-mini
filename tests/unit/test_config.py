@@ -62,9 +62,9 @@ def test_environment_overrides_yaml_port(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_core_profile_exits_successfully() -> None:
-    """Одноразовый прогон core с планом завершается кодом 0."""
-    plan = REPO_ROOT / "configs" / "plans" / "inspect_eastern_wing.json"
-    assert main(["--config", str(APP_YAML), "--plan", str(plan)]) == 0
+    """Одноразовый прогон core в режиме fast завершается кодом 0."""
+    plan = REPO_ROOT / "configs" / "plans" / "hop_and_return.json"
+    assert main(["--config", str(APP_YAML), "--plan", str(plan)], mode="fast") == 0
 
 
 def test_profile_text_is_not_a_successful_start(

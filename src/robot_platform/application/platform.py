@@ -207,6 +207,20 @@ class Application:
         self.request_cancel()
         return task
 
+    def confirm_task(self, task_id: UUID) -> Task:
+        """Помечает текущую задачу: после resume навигатор вернёт ей право движения."""
+        current = self.task
+        if (
+            current is None
+            or current.task_id != task_id
+            or current.status is not TaskStatus.RUNNING
+        ):
+            raise DomainError("CONFIRM_REFUSED")
+        if not self._adapter.paused:
+            raise DomainError("NOT_PAUSED")
+        self._navigation.confirm_motion()
+        return current
+
     def request_cancel(self) -> None:
         """Ставит флаг отмены, который навигация видит на следующем tick."""
         self.cancel_requested = True

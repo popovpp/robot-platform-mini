@@ -44,7 +44,7 @@ def build_manual_stack(
 ) -> ManualStack:
     """Собирает мир, симулятор, Safety, адаптер, навигацию и Application.
 
-    mode подменяет режим часов из simulator.yaml. Процесс его не передаёт.
+    mode подменяет режим часов из simulator.yaml. Командная строка его не задаёт.
     """
     if config is None:
         simulator_path = repo_root / "configs" / "simulator.yaml"

@@ -1,0 +1,8 @@
+{
+  "intent": "ACTION",
+  "actions": [
+    {"skill": "navigate_to_waypoint", "parameters": {"waypoint_id": "near_base"}},
+    {"skill": "return_to_base", "parameters": {}}
+  ],
+  "clarification_question": null
+}

@@ -309,6 +309,17 @@ def _router() -> APIRouter:
         return _task_view(task)
 
     @router.post(
+        "/api/v1/tasks/{task_id}/confirm",
+        response_model=TaskBody,
+        tags=["tasks"],
+    )
+    def confirm_task(task_id: UUID, request: Request) -> TaskBody:
+        """На паузе помечает текущую задачу к возврату права движения."""
+        _require_task(request, task_id)
+        task = _runtime(request).stack.application.confirm_task(task_id)
+        return _task_view(task)
+
+    @router.post(
         "/api/v1/simulation/start",
         response_model=SimulationStateBody,
         tags=["simulation"],

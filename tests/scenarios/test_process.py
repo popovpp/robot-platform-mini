@@ -1,4 +1,4 @@
-"""Журнал запущенного процесса: успешный прогон и остановка у eastern_entrance."""
+"""Журнал запущенного процесса: короткий прогон и остановка у near_base."""
 
 from __future__ import annotations
 
@@ -28,9 +28,9 @@ def _records(stderr: str) -> list[dict[str, object]]:
 def test_process_log_follows_the_route_back_to_base(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Успешный процесс пишет seed и tick до возвращения на базу."""
-    plan = ROOT / "configs" / "plans" / "inspect_eastern_wing.json"
-    assert main(["--config", str(APP_YAML), "--plan", str(plan)]) == 0
+    """Успешный процесс в режиме fast пишет seed и tick до возвращения на базу."""
+    plan = ROOT / "configs" / "plans" / "hop_and_return.json"
+    assert main(["--config", str(APP_YAML), "--plan", str(plan)], mode="fast") == 0
     records = _records(capsys.readouterr().err)
     messages = [item["message"] for item in records]
     assert "run started" in messages
@@ -41,24 +41,35 @@ def test_process_log_follows_the_route_back_to_base(
     reached = [
         item["waypoint_id"] for item in records if item["message"] == "waypoint reached"
     ]
-    assert reached[0] == "eastern_entrance"
+    assert reached[0] == "near_base"
     assert reached[-1] == "base"
     terminal = next(item for item in records if item["message"] == "task terminal")
     assert terminal["status"] == "COMPLETED"
     _assert_route_ticks(records)
 
 
-def test_process_log_stops_at_eastern_entrance(
+def test_process_log_stops_at_near_base(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Аварийный процесс пишет tick до остановки у eastern_entrance."""
-    code = main(["--config", str(APP_YAML), "--fail-lidar-after", "eastern_entrance"])
+    """Аварийный процесс в режиме fast пишет tick до остановки у near_base."""
+    plan = ROOT / "configs" / "plans" / "hop_and_return.json"
+    code = main(
+        [
+            "--config",
+            str(APP_YAML),
+            "--plan",
+            str(plan),
+            "--fail-lidar-after",
+            "near_base",
+        ],
+        mode="fast",
+    )
     assert code == 1
     records = _records(capsys.readouterr().err)
     reached = [
         item["waypoint_id"] for item in records if item["message"] == "waypoint reached"
     ]
-    assert reached == ["eastern_entrance"]
+    assert reached == ["near_base"]
     assert any(item["message"] == "lidar" for item in records)
     terminal = next(item for item in records if item["message"] == "task terminal")
     assert terminal["status"] == "FAILED"

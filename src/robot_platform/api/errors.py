@@ -69,6 +69,16 @@ def from_domain(exc: DomainError) -> ApiError:
         return ApiError(409, "TASK_CONFLICT", "Другая задача движения уже идёт.")
     if text == "TASK_ACTIVE":
         return ApiError(409, "TASK_ACTIVE", "Сброс мира при активной задаче запрещён.")
+    if text == "NOT_PAUSED":
+        return ApiError(
+            409, "NOT_PAUSED", "Подтверждение движения доступно только на паузе."
+        )
+    if text == "CONFIRM_REFUSED":
+        return ApiError(
+            409,
+            "CONFIRM_REFUSED",
+            "Подтвердить можно только текущую выполняемую задачу.",
+        )
     if isinstance(exc, SafetyError):
         status = 409 if "скорость" in text or "корпус" in text else 503
         return ApiError(status, "RESET_REFUSED", text)
