@@ -1,0 +1,12 @@
+llm:
+  model_path: models/llm/Qwen3-1.7B-Q4_K_M.gguf
+  n_threads: 2
+  n_ctx: 2048
+  n_batch: 128
+  n_gpu_layers: 0
+  plan_max_tokens: 384
+  response_max_tokens: 96
+scheduler:
+  max_concurrent_inference: 1
+  queue_size: 10
+  request_timeout_s: 25

@@ -44,6 +44,9 @@ _TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
 _IMMEDIATE = {Intent.QUERY, Intent.CLARIFICATION, Intent.UNKNOWN}
 
 
+ACCEPTANCE_PHRASE = "Задача принята."
+
+
 @dataclass(frozen=True)
 class AcceptedCommand:
     """Ответ на команду, которая движение не ждёт до конца."""
@@ -51,6 +54,7 @@ class AcceptedCommand:
     task: Task | None
     intent: str
     clarification_question: str | None
+    response: str | None = None
 
 
 class Application:
@@ -113,10 +117,13 @@ class Application:
         *,
         description: str,
         request_id: UUID | None = None,
+        before_motion: Callable[[], None] | None = None,
+        on_visit: Callable[[str], None] | None = None,
     ) -> AcceptedCommand:
         """Принимает план и для ACTION возвращает задачу до приезда.
 
         Неверный план поднимает ValidationError или DomainError, а не молчит.
+        before_motion вызывается после проверки и до выдачи права движения.
         """
         if self.motion_conflict(payload) == "TASK_CONFLICT":
             raise DomainError("TASK_CONFLICT")
@@ -127,6 +134,10 @@ class Application:
         if plan.intent is Intent.STOP:
             await self.emergency_stop()
             return AcceptedCommand(None, Intent.STOP.value, None)
+        if on_visit is not None:
+            self._on_visit = on_visit
+        if before_motion is not None:
+            before_motion()
         ready = asyncio.Event()
         holder: dict[str, Task] = {}
 
@@ -153,7 +164,15 @@ class Application:
         )
         self._remember_drive(drive)
         await asyncio.wait_for(ready.wait(), timeout=5)
-        return AcceptedCommand(holder["task"], plan.intent.value, None)
+        task = holder["task"]
+        log_json(
+            "application",
+            ACCEPTANCE_PHRASE,
+            request_id=request_id,
+            task_id=task.task_id,
+            response=ACCEPTANCE_PHRASE,
+        )
+        return AcceptedCommand(task, plan.intent.value, None, ACCEPTANCE_PHRASE)
 
     async def open_navigation(
         self,

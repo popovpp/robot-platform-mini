@@ -1,5 +1,5 @@
 dt_s: 0.05
-mode: realtime
+mode: realtime_8
 seed: 1
 robot_radius_m: 0.25
 max_linear_m_s: 0.8

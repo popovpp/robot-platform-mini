@@ -6,10 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from robot_platform.adapters.simulator_adapter import SimulatorAdapter
+from robot_platform.agent.planner import TextPlanner
 from robot_platform.application.control_gate import ControlGate
 from robot_platform.application.platform import Application
 from robot_platform.config import AppConfig
 from robot_platform.domain.world import World
+from robot_platform.inference.manager import ModelManager
+from robot_platform.inference.scheduler import Scheduler
 from robot_platform.infrastructure.event_bus import EventBus
 from robot_platform.navigation.service import NavigationService
 from robot_platform.safety.config import load_safety_config
@@ -34,6 +37,10 @@ class ManualStack:
     application: Application
     bus: EventBus
     gate: ControlGate
+    planner: TextPlanner | None = None
+    scheduler: Scheduler | None = None
+    manager: ModelManager | None = None
+    model_ready: bool = True
 
 
 def build_manual_stack(

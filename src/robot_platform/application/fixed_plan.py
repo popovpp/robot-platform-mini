@@ -76,25 +76,29 @@ class PlanHost(Protocol):
 def validate_fixed_plan(plan: FixedPlan, world: World) -> None:
     """Проверяет сочетание intent, skills реестра и ключей мира."""
     if plan.intent is Intent.ACTION and not plan.actions:
-        raise DomainError("ACTION требует непустой список действий")
+        raise DomainError("ACTION requires a non-empty action list")
     if plan.intent is Intent.CLARIFICATION and (
         plan.actions or not plan.clarification_question
     ):
-        raise DomainError("CLARIFICATION требует вопрос и пустые действия")
+        raise DomainError("CLARIFICATION requires a question and empty actions")
     if plan.intent is Intent.UNKNOWN and plan.actions:
-        raise DomainError("UNKNOWN не исполняет действия")
+        raise DomainError("UNKNOWN does not execute actions")
     registry = skill_registry()
     for action in plan.actions:
         spec = registry.get(action.skill)
         if spec is None:
-            raise DomainError(f"неизвестный skill {action.skill}")
+            raise DomainError(f"unknown skill {action.skill}")
         keys = set(action.parameters)
         missing = spec.required - keys
         extra = keys - spec.required - spec.optional
         if missing or extra:
-            raise DomainError(f"неверные параметры {action.skill}")
+            raise DomainError(f"invalid parameters for {action.skill}")
         if action.skill == "inspect_area":
-            world.area(action.parameters["area_id"])
+            area_id = action.parameters["area_id"]
+            try:
+                world.area(area_id)
+            except DomainError as exc:
+                raise DomainError(f"unknown area {area_id}") from exc
 
 
 class _PlanCancelled(Exception):

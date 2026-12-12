@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from typing import Any
 from uuid import UUID, uuid4
 
-from robot_platform.domain.errors import DomainError
+from robot_platform.domain.errors import DomainError, InferenceUnavailable, PlanRejected
 from robot_platform.safety.guard import SafetyError
 
 _request_id: ContextVar[str | None] = ContextVar(
@@ -79,6 +79,16 @@ def from_domain(exc: DomainError) -> ApiError:
             "CONFIRM_REFUSED",
             "Подтвердить можно только текущую выполняемую задачу.",
         )
+    if text == "MOTION_LATCHED":
+        return ApiError(
+            409,
+            "MOTION_LATCHED",
+            "Аварийная блокировка не даёт начать движение.",
+        )
+    if isinstance(exc, PlanRejected):
+        return ApiError(400, "BAD_REQUEST", str(exc))
+    if isinstance(exc, InferenceUnavailable):
+        return ApiError(503, "PLANNER_UNAVAILABLE", str(exc))
     if isinstance(exc, SafetyError):
         status = 409 if "скорость" in text or "корпус" in text else 503
         return ApiError(status, "RESET_REFUSED", text)

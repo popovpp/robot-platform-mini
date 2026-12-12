@@ -147,13 +147,14 @@ class TaskBody(BaseModel):
 
 
 class CommandBody(BaseModel):
-    """Ответ на команду агента. Для ACTION task_id заполнен."""
+    """Ответ на команду агента. Для ACTION task_id и фраза принятия заполнены."""
 
     model_config = ConfigDict(extra="forbid")
 
     task_id: UUID | None
     intent: str
     clarification_question: str | None
+    response: str | None
 
 
 class NavigationRequest(BaseModel):
@@ -175,12 +176,11 @@ class NavigationAccepted(BaseModel):
 
 
 class AgentCommand(BaseModel):
-    """Текст сессии и необязательный готовый план профиля core."""
+    """Текст команды и необязательный готовый план профиля core."""
 
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1)
-    session_id: UUID
     plan: dict[str, Any] | None = None
 
 

@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from robot_platform.agent.command import accept_command
 from robot_platform.api.drive import (
     manual_step,
     release_waiting_tick,
@@ -115,7 +116,9 @@ def create_app(
         app.state.runtime = runtime
         runtime.accepting = True
         await stack.adapter.connect()
-        runtime.ready = True
+        runtime.ready = stack.model_ready
+        if stack.scheduler is not None:
+            stack.scheduler.start()
         stop = asyncio.Event()
         pace_task = asyncio.create_task(run_pacing(stack, stop))
         try:
@@ -131,6 +134,7 @@ def create_app(
                 pace_task.cancel()
             with suppress(asyncio.CancelledError):
                 await pace_task
+            await _stop_inference(runtime)
 
     app = FastAPI(
         title="Robot Platform",
@@ -271,15 +275,19 @@ def _router() -> APIRouter:
     async def agent_command(
         body: AgentCommand, request: Request, response: Response
     ) -> CommandBody:
-        """Принимает план. ACTION получает 202, вопрос и UNKNOWN — 200."""
-        if body.plan is None:
-            raise ApiError(
-                503, "PLANNER_UNAVAILABLE", "В профиле core нет планировщика."
-            )
-        accepted = await _runtime(request).stack.application.open_command(
-            body.plan,
-            description=body.text,
+        """Принимает план. ACTION получает 202 и тот же pacing, что simulation/start."""
+        stack = _runtime(request).stack
+
+        def begin_motion() -> None:
+            """Включает часы принятой задачи до выдачи права движения."""
+            start_pacing(stack)
+
+        accepted = await accept_command(
+            stack,
+            text=body.text,
+            plan=body.plan,
             request_id=_request_uuid(),
+            before_motion=begin_motion,
         )
         response.status_code = 200 if accepted.task is None else 202
         task_id = None if accepted.task is None else accepted.task.task_id
@@ -287,6 +295,7 @@ def _router() -> APIRouter:
             task_id=task_id,
             intent=accepted.intent,
             clarification_question=accepted.clarification_question,
+            response=accepted.response,
         )
 
     @router.get("/api/v1/tasks/{task_id}", response_model=TaskBody, tags=["tasks"])
@@ -415,6 +424,7 @@ def _router() -> APIRouter:
         """Снимок метрик процесса. Время inference в core пустое."""
         runtime = _runtime(request)
         stack = runtime.stack
+        inference_s = None if stack.scheduler is None else stack.scheduler.inference_s
         current = stack.application.task
         active = None
         if current is not None and current.status not in {
@@ -431,7 +441,7 @@ def _router() -> APIRouter:
             last_tick_duration_s=stack.adapter.last_tick_duration_s,
             event_loop_lag_s=runtime.event_loop_lag_s,
             event_queue_length=len(stack.bus),
-            inference_s=None,
+            inference_s=inference_s,
             rss_bytes=rss_bytes,
             cpu_time_s=cpu_time_s,
         )
@@ -560,6 +570,20 @@ async def _sample_lag(runtime: ApiRuntime) -> None:
     started = asyncio.get_running_loop().time()
     await asyncio.sleep(0)
     runtime.event_loop_lag_s = asyncio.get_running_loop().time() - started
+
+
+async def _stop_inference(runtime: ApiRuntime) -> None:
+    """Отменяет очередь и ждёт backend. Неуспевший вызов модель не выгружает."""
+    scheduler = runtime.stack.scheduler
+    if scheduler is None:
+        return
+    finished = await scheduler.shutdown(runtime.shutdown_budget_s)
+    if not finished:
+        log_json("inference", "SHUTDOWN_TIMEOUT")
+        return
+    manager = runtime.stack.manager
+    if manager is not None:
+        manager.close()
 
 
 async def _stop_drive(runtime: ApiRuntime) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -108,7 +109,7 @@ def test_routes_statuses_and_error_shape() -> None:
         _assert_error(
             client.post(
                 "/api/v1/agent/command",
-                json={"text": "Inspect", "session_id": str(uuid4())},
+                json={"text": "Inspect"},
             ),
             503,
             "PLANNER_UNAVAILABLE",
@@ -169,7 +170,7 @@ def test_routes_statuses_and_error_shape() -> None:
         _assert_error(
             client.post(
                 "/api/v1/agent/command",
-                json={"text": "", "session_id": str(uuid4()), "plan": PLAN},
+                json={"text": "", "plan": PLAN},
             ),
             422,
             "VALIDATION",
@@ -317,6 +318,35 @@ def test_realtime_factor_paces_and_rejects_a_bad_suffix() -> None:
     app = create_app(bad)
     with TestClient(app) as client:
         _assert_error(client.post("/api/v1/simulation/start"), 400, "BAD_REQUEST")
+
+
+def test_action_starts_pacing_without_a_separate_start() -> None:
+    """202 на ACTION включает pacing и доводит план. QUERY часы не трогает."""
+    stack = build_manual_stack(ROOT, mode="manual")
+    stack.simulator.config = stack.simulator.config.model_copy(update={"mode": "fast"})
+    app = create_app(stack)
+    with TestClient(app) as client:
+        asked = _assert_ok(
+            client.post("/api/v1/agent/command", json=_command(_query_plan())),
+            200,
+        )
+        assert asked["task_id"] is None
+        idle = client.get("/api/v1/simulation/state").json()
+        assert idle["pacing"] is False
+        assert idle["simulation_time"] == 0
+        _assert_ok(client.post("/api/v1/simulation/pause"), 200)
+        accepted = _assert_ok(
+            client.post("/api/v1/agent/command", json=_command(HOP)), 202
+        )
+        started = client.get("/api/v1/simulation/state").json()
+        assert started["paused"] is False
+        assert started["pacing"] is True
+        task = _wait_motion(client, accepted["task_id"])
+        assert task["status"] == "COMPLETED"
+        assert [item["waypoint_id"] for item in task["result"]["visits"]] == [
+            "near_base",
+            "base",
+        ]
 
 
 def test_two_actions_conflict_and_cancel_is_idempotent() -> None:
@@ -538,6 +568,18 @@ def test_lidar_failure_keeps_a_partial_report() -> None:
         assert second["report"]["error"] is None
 
 
+def _wait_motion(client: TestClient, task_id: str) -> dict[str, Any]:
+    """Ждёт, пока pacing сам доведёт задачу до терминального статуса."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        task = client.get(f"/api/v1/tasks/{task_id}").json()
+        if task["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+            assert isinstance(task, dict)
+            return task
+        time.sleep(0.01)
+    raise AssertionError("задача не завершилась")
+
+
 def _drive(client: TestClient, task_id: str) -> dict[str, Any]:
     """Шагает manual, пока задача не станет терминальной."""
     for _ in range(20000):
@@ -562,7 +604,6 @@ def _command(plan: dict[str, object]) -> dict[str, object]:
     """Собирает команду агента с готовым планом."""
     return {
         "text": "Inspect the eastern wing and return to base.",
-        "session_id": str(uuid4()),
         "plan": plan,
     }
 

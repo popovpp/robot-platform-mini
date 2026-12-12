@@ -149,7 +149,7 @@ robot-platform-mini/
 
 ## 5. Идентификаторы, время, геометрия
 
-UUID: `request_id`, `task_id`, `command_id`, `event_id`, `session_id`, `turn_id`, `operation_id`, `fault_id`.
+UUID: `request_id`, `task_id`, `command_id`, `event_id`, `turn_id`, `operation_id`, `fault_id`.
 
 Стабильные ключи конфигурации: `^[a-z][a-z0-9_]{0,63}$`, уникальны в своём реестре.
 
@@ -347,7 +347,7 @@ Watchdog скорости: 0,20 simulation seconds. Нет обновления 
 
 Отмена: остановить активную операцию, подтвердить результат, перевести задачу в `CANCELLED`. Нет подтверждения остановки — `FAILED` с `STOP_UNCONFIRMED`. Повторная отмена терминальной задачи результат не меняет. Результат устаревшей операции следующий шаг не запускает.
 
-`submit_command` может держать HTTP, пока планируется ответ, и не ждёт окончания навигации. Планы `ACTION` резервируют движение только после полной валидации. Для `QUERY`, `CLARIFICATION` и `UNKNOWN` задача движения не создаётся.
+`submit_command` может держать HTTP, пока планируется ответ, и не ждёт окончания навигации. Планы `ACTION` резервируют движение только после полной валидации. Для `QUERY`, `CLARIFICATION` и `UNKNOWN` задача движения не создаётся. Ответ `202` на `POST /api/v1/agent/command` включает тот же pacing, что `POST /api/v1/simulation/start`: в `fast`, `realtime` и `realtime_N` робот едет без отдельного start. В `manual` по-прежнему нужен step. Ответ `200` pacing не включает.
 
 ### 11.1. План
 
@@ -366,7 +366,7 @@ Watchdog скорости: 0,20 simulation seconds. Нет обновления 
 
 `intent`: `QUERY`, `ACTION`, `CONTROL`, `STOP`, `CLARIFICATION`, `UNKNOWN`. Поле аргументов только `parameters`. `ACTION` требует непустой `actions`. `CLARIFICATION` требует вопрос и пустые `actions`. `UNKNOWN` ничего не исполняет. Неизвестные поля, skills и ключи мира отклоняются (`extra = forbid`). Усечённый JSON не исполняется.
 
-В профиле `text`: модель Qwen3-1.7B Q4_K_M, `n_threads` 2, `n_ctx` 2048, `n_batch` 128, `plan_max_tokens` 384, `response_max_tokens` 96, не больше 6 действий, не больше двух генераций на запрос. Chat template отключает reasoning-блок. Это проверяется smoke test. Свободный текст модели не разрешает действие. Фразу о принятии задачи собирает Application после регистрации. Итоговый отчёт и аварийное сообщение — шаблоны по типизированным данным.
+В профиле `text`: модель Qwen3-1.7B Q4_K_M, `n_threads` 2, `n_ctx` 2048, `n_batch` 128, `plan_max_tokens` 384, `response_max_tokens` 96, не больше 6 действий, не больше двух генераций на запрос. Вторая генерация получает новый промпт: исходную команду, отклонённый ответ, текст ошибки валидатора и указание исправить. Повтор того же промпта не делается. Chat template отключает reasoning-блок. Это проверяется smoke test. Свободный текст модели не разрешает действие. Фразу о принятии задачи собирает Application после регистрации и пишет её в поле `response` и в журнал. Итоговый отчёт и аварийное сообщение — шаблоны по типизированным данным.
 
 ### 11.2. Skills среза
 
@@ -430,7 +430,7 @@ Shutdown: запрет новых запросов, остановка робо�
 | POST | `/api/v1/robots/inspection_robot_01/navigation` | задача навигации, 202 |
 | POST | `/api/v1/robots/inspection_robot_01/stop` | независимый STOP |
 | POST | `/api/v1/robots/inspection_robot_01/safety/reset` | снять latch, иначе 409/503 |
-| POST | `/api/v1/agent/command` | план; 202 для ACTION, 200 для QUERY и уточнения |
+| POST | `/api/v1/agent/command` | план; 202 для ACTION включает pacing, 200 для QUERY и уточнения |
 | GET | `/api/v1/tasks/{task_id}` | состояние и частичный или финальный результат |
 | POST | `/api/v1/tasks/{task_id}/cancel` | идемпотентная отмена |
 | POST | `/api/v1/tasks/{task_id}/confirm` | на паузе вернуть право текущей задаче, иначе 409 |
@@ -452,7 +452,7 @@ Shutdown: запрет новых запросов, остановка робо�
 Навигационный запрос содержит `target_waypoint_id` либо `target_pose`, не оба. Команда агента:
 
 ```json
-{"text": "Inspect the eastern wing and return to base.", "session_id": "<uuid>"}
+{"text": "Inspect the eastern wing and return to base."}
 ```
 
 В профиле `core` тот же endpoint принимает необязательное поле `plan` с уже валидным планом и тогда не вызывает LLM. Так сценарный тест и демо без модели идут тем же Application, что и текстовый профиль.
