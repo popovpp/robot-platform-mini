@@ -82,15 +82,15 @@ def test_models_yaml_matches_the_text_profile() -> None:
     """Рабочий models.yaml хранит лимиты среза и не требует ASR."""
     config = load_models_config(ROOT / "configs" / "models.yaml")
     assert config.llm.model_path == "models/llm/Qwen3-1.7B-Q4_K_M.gguf"
-    assert config.llm.n_threads == 2
+    assert config.llm.n_threads == 4
     assert config.llm.n_ctx == 2048
-    assert config.llm.n_batch == 128
+    assert config.llm.n_batch == 512
     assert config.llm.n_gpu_layers == 0
     assert config.llm.plan_max_tokens == 384
     assert config.llm.response_max_tokens == 96
     assert config.scheduler.max_concurrent_inference == 1
     assert config.scheduler.queue_size == 10
-    assert config.scheduler.request_timeout_s == 15
+    assert config.scheduler.request_timeout_s == 25
     assert config.asr is None
     assert config.tts is None
 

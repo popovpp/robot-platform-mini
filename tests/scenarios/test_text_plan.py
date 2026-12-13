@@ -33,6 +33,11 @@ _VISITS = [
     "eastern_waypoint_3",
     "base",
 ]
+_WARM = {
+    "intent": "INITIALIZE",
+    "actions": [{"skill": "warm_up", "parameters": {}}],
+    "clarification_question": None,
+}
 
 
 class ScriptedBackend:
@@ -130,8 +135,8 @@ def test_text_plan_lidar_failure_keeps_a_partial_report() -> None:
 
 
 def test_text_http_uses_the_model_only_without_a_plan() -> None:
-    """Готовый plan не вызывает модель. Текст без plan возвращает фразу и 202."""
-    backend = ScriptedBackend([json.dumps(_WING)])
+    """Готовый plan модель не вызывает. Текст без plan вызывает её после прогрева."""
+    backend = ScriptedBackend([json.dumps(_WARM), json.dumps(_WING)])
     stack = _wired(backend)
     app = create_app(stack)
     with TestClient(app) as client:
@@ -141,7 +146,7 @@ def test_text_http_uses_the_model_only_without_a_plan() -> None:
         )
         assert supplied.status_code == 202
         assert supplied.json()["response"] == ACCEPTANCE_PHRASE
-        assert backend.calls == 0
+        assert backend.calls == 1
         task_id = supplied.json()["task_id"]
         client.post(f"/api/v1/tasks/{task_id}/cancel")
         for _ in range(100):
@@ -157,14 +162,14 @@ def test_text_http_uses_the_model_only_without_a_plan() -> None:
         )
         assert asked.status_code == 202
         assert asked.json()["response"] == ACCEPTANCE_PHRASE
-        assert backend.calls == 1
+        assert backend.calls == 2
         metrics = client.get("/api/v1/metrics").json()
         assert metrics["inference_s"] is not None
 
 
 def test_two_bad_generations_do_not_create_a_task() -> None:
     """Две неудачи дают 400, задачи и вызова движения нет."""
-    backend = ScriptedBackend(["не json", "тоже не json"])
+    backend = ScriptedBackend([json.dumps(_WARM), "не json", "тоже не json"])
     stack = _wired(backend)
     app = create_app(stack)
     with TestClient(app) as client:
@@ -172,7 +177,7 @@ def test_two_bad_generations_do_not_create_a_task() -> None:
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "BAD_REQUEST"
         assert stack.application.tasks == []
-    assert backend.calls == 2
+    assert backend.calls == 3
 
 
 def test_text_profile_without_model_is_alive_but_not_ready() -> None:

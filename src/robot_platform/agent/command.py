@@ -10,7 +10,7 @@ from robot_platform.application.platform import AcceptedCommand
 from robot_platform.composition import ManualStack
 from robot_platform.domain.errors import DomainError, InferenceUnavailable
 
-_MOTION = {"ACTION", "CONTROL"}
+_MOTION = {"ACTION"}
 
 
 async def accept_command(

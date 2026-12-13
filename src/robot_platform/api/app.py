@@ -119,6 +119,8 @@ def create_app(
         runtime.ready = stack.model_ready
         if stack.scheduler is not None:
             stack.scheduler.start()
+        if stack.planner is not None:
+            await stack.planner.warm_up()
         stop = asyncio.Event()
         pace_task = asyncio.create_task(run_pacing(stack, stop))
         try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ class LlamaBackend:
             n_threads=llm.n_threads,
             n_batch=llm.n_batch,
             n_gpu_layers=llm.n_gpu_layers,
-            verbose=False,
+            verbose=True,
         )
 
     def complete(self, prompt: str, *, max_tokens: int) -> str:
@@ -34,6 +35,7 @@ class LlamaBackend:
         handler: Any = self._model.chat_handler or self._model._chat_handlers.get(
             self._model.chat_format
         )
+        started = time.perf_counter()
         if handler is None:
             raise DomainError("у модели нет chat template")
         result: Any = handler(
@@ -42,12 +44,35 @@ class LlamaBackend:
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": prompt},
             ],
+            # response_format={
+            #     "type": "json_object",
+            #     "schema": PLAN_JSON_SCHEMA,
+            # },
             max_tokens=max_tokens,
+            # temperature=0.0,
             enable_thinking=False,
         )
+
+        choice = result["choices"][0]
+        # message = choice.get("message", {})
+        # content = message.get("content")
+
+        inference_time = time.perf_counter() - started
+
+        # Временная диагностика.
+        print("\n--- LLM diagnostics ---")
+        print(f"Prompt characters: {len(prompt)}")
+        print(f"Inference wall time: {inference_time:.2f}s")
+        print(f"Usage: {result.get('usage')}")
+        print(f"Finish reason: {choice.get('finish_reason')}")
+
         content: Any = result["choices"][0]["message"]["content"]
         if not isinstance(content, str) or not content.strip():
-            raise DomainError("модель не вернула текст")
+            raise DomainError(
+                "модель не вернула текст: "
+                f"finish_reason={choice.get('finish_reason')}, "
+                f"usage={result.get('usage')}"
+            )
         return content
 
     def warmup(self) -> None:

@@ -130,9 +130,8 @@ def test_prompts_name_parameter_placeholders_and_expected_keys() -> None:
     assert '{"waypoint_id": "<waypoint>"}' in first
     assert '{"task_id": "<id>"}' in first
     assert "other skills: parameters {}" in first
-    assert "orders inspection or movement is ACTION" in first
-    assert "clarification_question is null" in first
-    assert "Do not add navigate_to_waypoint for those points." in first
+    assert "intent is one of ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN." in first
+    assert "Never add navigate_to_waypoint before or after inspect_area" in first
     assert '"area_id": "eastern_wing"' not in first
     repair = backend.prompts[1]
     assert "invalid parameters for inspect_area" in repair
@@ -140,7 +139,7 @@ def test_prompts_name_parameter_placeholders_and_expected_keys() -> None:
     assert 'inspect_area: parameters {"area_id": "<area>"}' in repair
     assert "return_to_base: parameters {}" in repair
     assert "Return one JSON object" not in repair
-    assert "orders inspection or movement is ACTION" not in repair
+    assert "ACTION EXTRACTION RULES" not in repair
 
 
 def test_two_failures_reject_the_plan() -> None:
@@ -157,6 +156,127 @@ def test_two_failures_reject_the_plan() -> None:
                 await accept_command(
                     stack_with_planner,
                     text="иди",
+                    plan=None,
+                    request_id=None,
+                )
+        finally:
+            await scheduler.shutdown(1)
+
+    asyncio.run(run())
+    assert stack.application.task is None
+    assert len(backend.prompts) == 2
+
+
+def test_unknown_intent_is_repaired_like_a_validation_error() -> None:
+    """UNKNOWN отклоняется и уходит во вторую генерацию, как ошибка валидатора."""
+    unknown = json.dumps(
+        {"intent": "UNKNOWN", "actions": [], "clarification_question": None}
+    )
+    backend = ScriptedBackend([unknown, json.dumps(_HOP)])
+
+    async def run() -> dict[str, object]:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        try:
+            return await planner.plan("абракадабра")
+        finally:
+            await scheduler.shutdown(1)
+
+    payload = asyncio.run(run())
+    assert payload == _HOP
+    assert len(backend.prompts) == 2
+    assert "UNKNOWN cannot be interpreted" in backend.prompts[1]
+
+
+def test_action_stop_robot_is_repaired_with_that_error() -> None:
+    """ACTION и stop_robot отклоняются, вторая генерация получает эту ошибку."""
+    bad = json.dumps(
+        {
+            "intent": "ACTION",
+            "actions": [{"skill": "stop_robot", "parameters": {}}],
+            "clarification_question": None,
+        }
+    )
+    stopped = json.dumps(
+        {
+            "intent": "STOP",
+            "actions": [{"skill": "stop_robot", "parameters": {}}],
+            "clarification_question": None,
+        }
+    )
+    backend = ScriptedBackend([bad, stopped])
+
+    async def run() -> dict[str, object]:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        try:
+            return await planner.plan("Stop the robot immediately.")
+        finally:
+            await scheduler.shutdown(1)
+
+    payload = asyncio.run(run())
+    assert payload["intent"] == "STOP"
+    assert len(backend.prompts) == 2
+    assert "stop_robot must be the only action in a STOP plan" in backend.prompts[1]
+
+
+def test_initialize_is_accepted_without_a_second_generation() -> None:
+    """Верный INITIALIZE возвращается сразу, второй запрос не уходит."""
+    ready = json.dumps(
+        {
+            "intent": "INITIALIZE",
+            "actions": [{"skill": "warm_up", "parameters": {}}],
+            "clarification_question": None,
+        }
+    )
+    backend = ScriptedBackend([ready, json.dumps(_HOP)])
+
+    async def run() -> dict[str, object]:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        try:
+            return await planner.plan("Warm up")
+        finally:
+            await scheduler.shutdown(1)
+
+    payload = asyncio.run(run())
+    assert payload["intent"] == "INITIALIZE"
+    assert len(backend.prompts) == 1
+
+
+def test_invalid_initialize_is_rejected_without_a_retry() -> None:
+    """Неверный INITIALIZE не вызывает ремонт и наружу из прогрева не выходит."""
+    bad = json.dumps(
+        {"intent": "INITIALIZE", "actions": [], "clarification_question": None}
+    )
+    backend = ScriptedBackend([bad, bad])
+
+    async def run() -> None:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        try:
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Warm up")
+            await planner.warm_up()
+        finally:
+            await scheduler.shutdown(1)
+
+    asyncio.run(run())
+    assert len(backend.prompts) == 2
+
+
+def test_two_unknown_replies_reject_the_plan() -> None:
+    """Два ответа UNKNOWN исчерпывают повторы и задачу не создают."""
+    unknown = json.dumps(
+        {"intent": "UNKNOWN", "actions": [], "clarification_question": None}
+    )
+    backend = ScriptedBackend([unknown, unknown])
+    stack = build_manual_stack(ROOT, mode="manual")
+
+    async def run() -> None:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        wired = _with_planner(stack, planner, scheduler)
+        try:
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await accept_command(
+                    wired,
+                    text="абракадабра",
                     plan=None,
                     request_id=None,
                 )

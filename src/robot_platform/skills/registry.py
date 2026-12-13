@@ -15,7 +15,7 @@ class SkillSpec:
 
 
 def skill_registry() -> dict[str, SkillSpec]:
-    """Возвращает восемь skills среза и их схемы параметров."""
+    """Возвращает skills среза и их схемы параметров."""
     specs = (
         SkillSpec("get_robot_state", frozenset()),
         SkillSpec("get_battery_status", frozenset()),
@@ -25,5 +25,6 @@ def skill_registry() -> dict[str, SkillSpec]:
         SkillSpec("stop_robot", frozenset()),
         SkillSpec("get_task_status", frozenset({"task_id"})),
         SkillSpec("cancel_current_task", frozenset()),
+        SkillSpec("warm_up", frozenset()),
     )
     return {spec.name: spec for spec in specs}

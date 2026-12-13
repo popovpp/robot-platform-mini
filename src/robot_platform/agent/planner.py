@@ -20,6 +20,7 @@ from robot_platform.inference.scheduler import PRIORITY_LLM, Scheduler
 from robot_platform.skills.registry import SkillSpec, skill_registry
 
 _MAX_ACTIONS = 6
+WARMUP_COMMAND = "Warm up"
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```\Z", re.DOTALL)
 _PLACEHOLDER = {
     "area_id": "<area>",
@@ -61,6 +62,12 @@ class TextPlanner:
             priority=PRIORITY_LLM,
             deadline=deadline,
         )
+        if _declared_intent(raw) == "INITIALIZE":
+            try:
+                return self._accept(raw)
+            except PlanInvalid as exc:
+                log_json("agent", "план INITIALIZE отклонён", error=str(exc))
+                raise PlanRejected("План не прошёл проверку.") from exc
         try:
             return self._accept(raw)
         except PlanInvalid as first:
@@ -79,6 +86,16 @@ class TextPlanner:
                     error=str(second),
                 )
                 raise PlanRejected("План не прошёл проверку.") from second
+
+    async def warm_up(self) -> None:
+        """Один запрос «Warm up» заполняет KV-кэш. Задачу не создаёт.
+
+        Ошибка прогрева наружу не поднимается: сервер остаётся доступен.
+        """
+        try:
+            await self.plan(WARMUP_COMMAND)
+        except (PlanRejected, InferenceUnavailable) as exc:
+            log_json("agent", "прогрев модели не удался", error=type(exc).__name__)
 
     def _accept(self, raw: str) -> dict[str, Any]:
         """Проверяет один JSON. Ошибка содержит skills и ключи мира."""
@@ -110,10 +127,22 @@ def extract_json_object(text: str) -> Any:
     return value
 
 
+def _declared_intent(raw: str) -> str | None:
+    """Возвращает intent, если ответ — один JSON-объект. Иначе None."""
+    try:
+        payload = extract_json_object(raw)
+    except DomainError:
+        return None
+    intent = payload.get("intent")
+    if isinstance(intent, str):
+        return intent
+    return None
+
+
 def _request_prompt(text: str, world: World) -> str:
     """Собирает первый промпт: схема, реестр, выбор intent и команда."""
     return (
-        f"Command: {text} "
+        # f"Command: {text} "
         """
 ACTION EXTRACTION RULES:
 
@@ -124,9 +153,12 @@ or improve the requested task.
 
 Do not infer intermediate navigation steps.
 
+Find all the actions that are explicitly contained in the command.
+Make json object with all the actions.
+
 Skill mapping:
 - Inspect an area -> inspect_area
-- Return to base/home -> return_to_base
+- Return to base -> return_to_base
 - Get robot state -> get_robot_state
 - Get battery status -> get_battery_status
 - Navigate to waypoint -> navigate_to_waypoint
@@ -134,22 +166,66 @@ Skill mapping:
 - Stop robot -> stop_robot
 - Get task status -> get_task_status
 - Cancel current task -> cancel_current_task
+- Go to a named waypoint -> navigate_to_waypoint
+- Warm up -> warm_up
 
-- Go to a named waypoint/checkpoint -> navigate_to_waypoint
+Areas mapping:
+- Eastern wing -> eastern_wing
+- North yard -> north_yard
+- Central block -> central_block
+- Western wing -> western_wing
 
-Important:
+Waypoints mapping:
+- Base -> base
+- Near base -> near_base
+- Eastern entrance -> eastern_entrance
+- Eastern waypoint 1 -> eastern_waypoint_1
+- Eastern waypoint 2 -> eastern_waypoint_2
+- Eastern waypoint 3 -> eastern_waypoint_3
+
+INTENT CLASSIFICATION:
+
+Classify the command using these rules in the exact order:
+
+1. If the user explicitly requests an immediate robot stop:
+   - intent = "STOP"
+   - actions = [{"skill": "stop_robot", "parameters": {}}]
+   - clarification_question = null
+
+2. If the user requests a warm up:
+   - intent = "INITIALIZE"
+   - actions = [{"skill": "warm_up", "parameters": {}}]
+   - clarification_question = null
+
+3. If the user requests one or more executable skills,
+   and the command is not an immediate stop and not a warm up:
+   - intent = "ACTION"
+   - actions contains all explicitly requested skills
+   - clarification_question = null
+
+4. If the requested action or its target cannot be determined:
+   - intent = "CLARIFICATION"
+   - actions = []
+   - clarification_question contains one specific question
+
+5. If the command cannot be interpreted:
+   - intent = "UNKNOWN"
+   - actions = []
+   - clarification_question = null
+
+IMPORTANT:
+- STOP is a separate intent, not an ACTION.
+- stop_robot must never appear in an ACTION plan.
+- STOP must contain exactly one stop_robot action.
+- Never classify an immediate stop command as ACTION.
+- Do not ask for clarification for an explicit stop command.
 - inspect_area already handles navigation inside the area.
 - return_to_base is a complete action by itself.
 - Never add navigate_to_waypoint before or after inspect_area
   unless the user explicitly requests a waypoint.
 - Never add actions that are not explicitly requested.
-
-Clarification:
-- clarification_question must be null for a clear command.
-- Ask a question only if the requested action or its target
-  cannot be determined.
-- For ACTION, clarification_question must always be null.
-- For CLARIFICATION, actions must always be [].
+- intent is a category, NOT a skill name.
+- Never put a skill name or user command in intent.
 
 Output:
 - Preserve the user's action order.
@@ -157,10 +233,11 @@ Output:
 - Do not add explanations or questions outside the JSON.  
 """
         "Fields: intent, actions, clarification_question. "
-        "intent is one of QUERY, ACTION, CONTROL, STOP, CLARIFICATION, UNKNOWN. "
+        "intent is one of ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN. "
         "Each action has skill and parameters. "
         f"{_catalog(world)}\n"
         f"{_parameter_templates()}\n"
+        f"Command: {text}"
     )
 
 

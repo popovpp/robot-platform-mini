@@ -34,10 +34,9 @@ from robot_platform.skills.registry import skill_registry
 class Intent(StrEnum):
     """Тип намерения в структурированном плане."""
 
-    QUERY = "QUERY"
     ACTION = "ACTION"
-    CONTROL = "CONTROL"
     STOP = "STOP"
+    INITIALIZE = "INITIALIZE"
     CLARIFICATION = "CLARIFICATION"
     UNKNOWN = "UNKNOWN"
 
@@ -81,8 +80,24 @@ def validate_fixed_plan(plan: FixedPlan, world: World) -> None:
         plan.actions or not plan.clarification_question
     ):
         raise DomainError("CLARIFICATION requires a question and empty actions")
-    if plan.intent is Intent.UNKNOWN and plan.actions:
-        raise DomainError("UNKNOWN does not execute actions")
+    if plan.intent is Intent.UNKNOWN:
+        raise DomainError("UNKNOWN cannot be interpreted")
+    if plan.intent is Intent.INITIALIZE and (
+        len(plan.actions) != 1
+        or plan.actions[0].skill != "warm_up"
+        or plan.actions[0].parameters
+        or plan.clarification_question
+    ):
+        raise DomainError("INITIALIZE requires only warm_up")
+    if (
+        any(action.skill == "warm_up" for action in plan.actions)
+        and plan.intent is not Intent.INITIALIZE
+    ):
+        raise DomainError("warm_up requires intent INITIALIZE")
+    if any(action.skill == "stop_robot" for action in plan.actions) and (
+        plan.intent != Intent.STOP or len(plan.actions) != 1
+    ):
+        raise DomainError("stop_robot must be the only action in a STOP plan")
     registry = skill_registry()
     for action in plan.actions:
         spec = registry.get(action.skill)
@@ -119,13 +134,13 @@ async def run_fixed_plan(
     source: TaskSource = TaskSource.SYSTEM,
     request_id: UUID | None = None,
 ) -> Task | None:
-    """Исполняет план движения. QUERY, CLARIFICATION и UNKNOWN задачу не создают."""
+    """Исполняет план движения. CLARIFICATION и INITIALIZE задачу не создают."""
     try:
         plan = parse_fixed_plan(payload)
         validate_fixed_plan(plan, world)
     except (ValidationError, DomainError):
         return None
-    if plan.intent in {Intent.QUERY, Intent.CLARIFICATION, Intent.UNKNOWN}:
+    if plan.intent in {Intent.CLARIFICATION, Intent.INITIALIZE}:
         return None
     if plan.intent is Intent.STOP:
         if host is None:
@@ -215,6 +230,8 @@ async def _run_action(
         await robot.get_sensor_data("battery")
         return
     if action.skill == "get_task_status":
+        return
+    if action.skill == "warm_up":
         return
     raise DomainError(f"неизвестный skill {action.skill}")
 

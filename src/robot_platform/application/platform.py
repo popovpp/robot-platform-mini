@@ -41,7 +41,7 @@ from robot_platform.navigation.service import NavigationService
 from robot_platform.safety.guard import SafetyGuard
 
 _TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
-_IMMEDIATE = {Intent.QUERY, Intent.CLARIFICATION, Intent.UNKNOWN}
+_IMMEDIATE = {Intent.CLARIFICATION}
 
 
 ACCEPTANCE_PHRASE = "Задача принята."
@@ -129,8 +129,15 @@ class Application:
             raise DomainError("TASK_CONFLICT")
         plan = parse_fixed_plan(payload)
         validate_fixed_plan(plan, self._world)
+        if plan.intent is Intent.INITIALIZE:
+            return AcceptedCommand(None, plan.intent.value, None)
         if plan.intent in _IMMEDIATE:
-            return AcceptedCommand(None, plan.intent.value, plan.clarification_question)
+            return AcceptedCommand(
+                None,
+                plan.intent.value,
+                plan.clarification_question,
+                plan.clarification_question,
+            )
         if plan.intent is Intent.STOP:
             await self.emergency_stop()
             return AcceptedCommand(None, Intent.STOP.value, None)

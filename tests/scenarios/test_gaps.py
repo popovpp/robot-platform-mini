@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 import pytest
 
+from robot_platform.application.fixed_plan import (
+    parse_fixed_plan,
+    validate_fixed_plan,
+)
 from robot_platform.composition import build_manual_stack
+from robot_platform.domain.errors import DomainError
 from robot_platform.domain.events import PlatformEvent
 from robot_platform.domain.geometry import Pose, VelocityCommand
 from robot_platform.domain.navigation import NavigationStatus
@@ -46,7 +50,7 @@ _INTO_WALL = {
 
 
 def test_registry_lists_the_slice_skills() -> None:
-    """В реестре ровно восемь skills этого среза."""
+    """В реестре skills этого среза, включая прогрев модели."""
     assert set(skill_registry()) == {
         "get_robot_state",
         "get_battery_status",
@@ -56,6 +60,7 @@ def test_registry_lists_the_slice_skills() -> None:
         "stop_robot",
         "get_task_status",
         "cancel_current_task",
+        "warm_up",
     }
 
 
@@ -67,32 +72,58 @@ def test_guard_does_not_depend_on_the_simulator_class() -> None:
     assert "Simulator" not in source
 
 
-def test_query_clarification_and_unknown_do_not_create_a_task() -> None:
-    """QUERY, CLARIFICATION и UNKNOWN не доходят до создания задачи."""
+def test_clarification_returns_the_question_without_a_task() -> None:
+    """CLARIFICATION не создаёт задачу и отдаёт вопрос оператору."""
 
     async def run() -> None:
         stack = build_manual_stack(ROOT, mode="manual")
         await stack.adapter.connect()
-        payloads: tuple[Any, ...] = (
-            {"intent": "QUERY", "actions": [], "clarification_question": None},
+        accepted = await stack.application.open_command(
             {
                 "intent": "CLARIFICATION",
                 "actions": [],
                 "clarification_question": "куда ехать?",
             },
-            {"intent": "UNKNOWN", "actions": [], "clarification_question": None},
-            {
-                "intent": "QUERY",
-                "actions": [{"skill": "get_robot_state", "parameters": {}}],
-                "clarification_question": None,
-            },
+            description="уточнение",
         )
-        for payload in payloads:
-            task = await stack.application.submit_command(payload)
-            assert task is None
+        assert accepted.task is None
+        assert accepted.clarification_question == "куда ехать?"
+        assert accepted.response == "куда ехать?"
         assert stack.application.tasks == []
 
     asyncio.run(run())
+
+
+def test_initialize_does_not_start_a_task() -> None:
+    """INITIALIZE не создаёт задачу, не ставит latch и не отдаёт фразу приёма."""
+
+    async def run() -> None:
+        stack = build_manual_stack(ROOT, mode="manual")
+        await stack.adapter.connect()
+        accepted = await stack.application.open_command(
+            {
+                "intent": "INITIALIZE",
+                "actions": [{"skill": "warm_up", "parameters": {}}],
+                "clarification_question": None,
+            },
+            description="Warm up",
+        )
+        assert accepted.task is None
+        assert accepted.response is None
+        assert stack.application.tasks == []
+        assert stack.safety.latched is False
+
+    asyncio.run(run())
+
+
+def test_unknown_is_a_validation_error() -> None:
+    """UNKNOWN не исполняется: это ошибка валидации, а не успешный план."""
+    stack = build_manual_stack(ROOT, mode="manual")
+    plan = parse_fixed_plan(
+        {"intent": "UNKNOWN", "actions": [], "clarification_question": None}
+    )
+    with pytest.raises(DomainError, match="UNKNOWN cannot be interpreted"):
+        validate_fixed_plan(plan, stack.world)
 
 
 def test_explicit_stop_latches_without_a_task() -> None:
@@ -113,24 +144,25 @@ def test_explicit_stop_latches_without_a_task() -> None:
     asyncio.run(run())
 
 
-def test_stop_robot_skill_latches_and_fails_the_task() -> None:
-    """stop_robot ставит latch через Safety и не продолжает движение."""
+def test_stop_robot_with_action_intent_is_rejected() -> None:
+    """stop_robot при ACTION не исполняется и задачу не создаёт."""
 
     async def run() -> None:
         stack = build_manual_stack(ROOT, mode="manual")
         await stack.adapter.connect()
-        task = await stack.application.submit_command(
-            {
-                "intent": "ACTION",
-                "actions": [{"skill": "stop_robot", "parameters": {}}],
-                "clarification_question": None,
-            }
-        )
-        assert task is not None
-        assert task.status is TaskStatus.FAILED
-        assert task.error == "EMERGENCY_STOP"
-        assert stack.safety.latched
-        assert stack.simulator.velocity.linear == 0.0
+        with pytest.raises(
+            DomainError, match="stop_robot must be the only action in a STOP plan"
+        ):
+            await stack.application.open_command(
+                {
+                    "intent": "ACTION",
+                    "actions": [{"skill": "stop_robot", "parameters": {}}],
+                    "clarification_question": None,
+                },
+                description="остановись",
+            )
+        assert stack.application.tasks == []
+        assert stack.safety.latched is False
 
     asyncio.run(run())
 

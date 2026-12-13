@@ -114,12 +114,6 @@ def test_routes_statuses_and_error_shape() -> None:
             503,
             "PLANNER_UNAVAILABLE",
         )
-        query = _assert_ok(
-            client.post("/api/v1/agent/command", json=_command(_query_plan())),
-            200,
-        )
-        assert query["task_id"] is None
-        assert query["intent"] == "QUERY"
         clarification = _assert_ok(
             client.post(
                 "/api/v1/agent/command",
@@ -134,7 +128,9 @@ def test_routes_statuses_and_error_shape() -> None:
             200,
         )
         assert clarification["clarification_question"] == "Which wing?"
-        unknown = _assert_ok(
+        assert clarification["response"] == "Which wing?"
+        assert clarification["task_id"] is None
+        _assert_error(
             client.post(
                 "/api/v1/agent/command",
                 json=_command(
@@ -145,9 +141,9 @@ def test_routes_statuses_and_error_shape() -> None:
                     }
                 ),
             ),
-            200,
+            400,
+            "BAD_REQUEST",
         )
-        assert unknown["intent"] == "UNKNOWN"
         assert len(stack.application.tasks) == 1
         _assert_error(
             client.post(
@@ -321,16 +317,25 @@ def test_realtime_factor_paces_and_rejects_a_bad_suffix() -> None:
 
 
 def test_action_starts_pacing_without_a_separate_start() -> None:
-    """202 на ACTION включает pacing и доводит план. QUERY часы не трогает."""
+    """202 на ACTION включает pacing и доводит план. UNKNOWN часы не трогает."""
     stack = build_manual_stack(ROOT, mode="manual")
     stack.simulator.config = stack.simulator.config.model_copy(update={"mode": "fast"})
     app = create_app(stack)
     with TestClient(app) as client:
-        asked = _assert_ok(
-            client.post("/api/v1/agent/command", json=_command(_query_plan())),
-            200,
+        _assert_error(
+            client.post(
+                "/api/v1/agent/command",
+                json=_command(
+                    {
+                        "intent": "UNKNOWN",
+                        "actions": [],
+                        "clarification_question": None,
+                    }
+                ),
+            ),
+            400,
+            "BAD_REQUEST",
         )
-        assert asked["task_id"] is None
         idle = client.get("/api/v1/simulation/state").json()
         assert idle["pacing"] is False
         assert idle["simulation_time"] == 0
@@ -606,11 +611,6 @@ def _command(plan: dict[str, object]) -> dict[str, object]:
         "text": "Inspect the eastern wing and return to base.",
         "plan": plan,
     }
-
-
-def _query_plan() -> dict[str, object]:
-    """План вопроса без движения."""
-    return {"intent": "QUERY", "actions": [], "clarification_question": None}
 
 
 def _assert_ok(response: Response, status: int) -> dict[str, Any]:
