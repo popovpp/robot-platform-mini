@@ -423,10 +423,17 @@ def _router() -> APIRouter:
 
     @router.get("/api/v1/metrics", response_model=MetricsBody, tags=["metrics"])
     def metrics(request: Request) -> MetricsBody:
-        """Снимок метрик процесса. Время inference в core пустое."""
+        """Снимок метрик процесса. В core очередь и время inference пустые."""
         runtime = _runtime(request)
         stack = runtime.stack
-        inference_s = None if stack.scheduler is None else stack.scheduler.inference_s
+        scheduler = stack.scheduler
+        inference_s = None if scheduler is None else scheduler.inference_s
+        inference_queue_length = (
+            None if scheduler is None else scheduler.inference_queue_length
+        )
+        inference_queue_wait_s = (
+            None if scheduler is None else scheduler.inference_queue_wait_s
+        )
         current = stack.application.task
         active = None
         if current is not None and current.status not in {
@@ -443,6 +450,8 @@ def _router() -> APIRouter:
             last_tick_duration_s=stack.adapter.last_tick_duration_s,
             event_loop_lag_s=runtime.event_loop_lag_s,
             event_queue_length=len(stack.bus),
+            inference_queue_length=inference_queue_length,
+            inference_queue_wait_s=inference_queue_wait_s,
             inference_s=inference_s,
             rss_bytes=rss_bytes,
             cpu_time_s=cpu_time_s,

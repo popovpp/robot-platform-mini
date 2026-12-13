@@ -27,6 +27,7 @@ class _Job:
     max_tokens: int
     deadline: float
     future: asyncio.Future[str]
+    enqueued_at: float
 
 
 class Scheduler:
@@ -44,12 +45,18 @@ class Scheduler:
         self._worker: asyncio.Task[None] | None = None
         self._wake = asyncio.Event()
         self.inference_s: float | None = None
+        self.inference_queue_wait_s: float | None = None
 
     def start(self) -> None:
         """Поднимает цикл очереди. Повторный вызов новый цикл не создаёт."""
         if self._closed or self._worker is not None:
             return
         self._worker = asyncio.create_task(self._run(), name="inference-scheduler")
+
+    @property
+    def inference_queue_length(self) -> int:
+        """Число запросов, которые ещё не вошли в слот."""
+        return self._waiting
 
     async def submit(
         self,
@@ -68,7 +75,15 @@ class Scheduler:
         if self._waiting + int(self._busy) >= self._queue_size:
             raise InferenceUnavailable("очередь inference переполнена")
         future: asyncio.Future[str] = loop.create_future()
-        job = _Job(priority, self._seq, prompt, max_tokens, deadline, future)
+        job = _Job(
+            priority,
+            self._seq,
+            prompt,
+            max_tokens,
+            deadline,
+            future,
+            time.perf_counter(),
+        )
         self._seq += 1
         self._pending.append(job)
         self._waiting += 1
@@ -136,6 +151,7 @@ class Scheduler:
                     InferenceUnavailable("время планирования истекло")
                 )
             return
+        self.inference_queue_wait_s = time.perf_counter() - job.enqueued_at
         self._busy = True
         started = time.perf_counter()
         work = asyncio.create_task(

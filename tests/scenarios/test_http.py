@@ -128,7 +128,7 @@ def test_routes_statuses_and_error_shape() -> None:
             200,
         )
         assert clarification["clarification_question"] == "Which wing?"
-        assert clarification["response"] == "Which wing?"
+        assert clarification["response"] == "Уточняющий вопрос"
         assert clarification["task_id"] is None
         _assert_error(
             client.post(
@@ -251,6 +251,8 @@ def test_routes_statuses_and_error_shape() -> None:
 
         metrics = _assert_ok(client.get("/api/v1/metrics"), 200)
         assert metrics["inference_s"] is None
+        assert metrics["inference_queue_length"] is None
+        assert metrics["inference_queue_wait_s"] is None
         assert metrics["latched"] is True
         assert metrics["rss_bytes"] > 0
         assert metrics["cpu_time_s"] >= 0

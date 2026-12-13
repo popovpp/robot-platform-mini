@@ -13,7 +13,8 @@ import pytest
 
 from robot_platform.agent.command import accept_command
 from robot_platform.agent.planner import TextPlanner
-from robot_platform.application.platform import ACCEPTANCE_PHRASE
+from robot_platform.application.fixed_plan import Intent
+from robot_platform.application.platform import _RESPONSE
 from robot_platform.composition import ManualStack, build_manual_stack
 from robot_platform.domain.errors import DomainError, InferenceUnavailable, PlanRejected
 from robot_platform.inference.backend import TextBackend
@@ -411,7 +412,7 @@ def test_supplied_plan_skips_the_model() -> None:
                 plan=_HOP,
                 request_id=None,
             )
-            assert accepted.response == ACCEPTANCE_PHRASE
+            assert accepted.response == _RESPONSE[Intent.ACTION]
             assert accepted.task is not None
             drive = wired.application.drive
             assert drive is not None

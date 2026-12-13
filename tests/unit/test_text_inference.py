@@ -182,6 +182,31 @@ def test_eleventh_request_is_rejected_without_a_second_slot() -> None:
     asyncio.run(run())
 
 
+def test_queue_length_counts_jobs_that_have_not_entered_the_slot() -> None:
+    """Пока слот занят, метрика считает только ещё не начатые запросы."""
+
+    async def run() -> None:
+        backend = HoldBackend()
+        scheduler = _scheduler(backend, queue_size=10)
+        scheduler.start()
+        deadline = asyncio.get_running_loop().time() + 5
+        first = asyncio.create_task(_submit(scheduler, "run", deadline))
+        await asyncio.to_thread(backend.entered.wait)
+        assert scheduler.inference_queue_length == 0
+        waiting = asyncio.create_task(_submit(scheduler, "wait", deadline))
+        await asyncio.sleep(0.05)
+        assert scheduler.inference_queue_length == 1
+        backend.release.set()
+        await first
+        await waiting
+        assert scheduler.inference_queue_length == 0
+        assert scheduler.inference_queue_wait_s is not None
+        assert scheduler.inference_queue_wait_s > 0
+        await scheduler.shutdown(1)
+
+    asyncio.run(run())
+
+
 def test_timeout_keeps_the_slot_until_the_backend_returns() -> None:
     """Отмена ожидания не пускает следующий вызов, пока поток не закончил."""
 

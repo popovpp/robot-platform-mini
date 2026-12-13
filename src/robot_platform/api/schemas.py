@@ -244,6 +244,8 @@ class MetricsBody(BaseModel):
     last_tick_duration_s: float
     event_loop_lag_s: float
     event_queue_length: int
+    inference_queue_length: int | None
+    inference_queue_wait_s: float | None
     inference_s: float | None
     rss_bytes: int
     cpu_time_s: float

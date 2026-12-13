@@ -14,7 +14,8 @@ from robot_platform.agent.command import accept_command
 from robot_platform.agent.planner import TextPlanner
 from robot_platform.api.app import create_app
 from robot_platform.api.report import build_report
-from robot_platform.application.platform import ACCEPTANCE_PHRASE
+from robot_platform.application.fixed_plan import Intent
+from robot_platform.application.platform import _RESPONSE
 from robot_platform.composition import ManualStack, build_manual_stack
 from robot_platform.domain.task import StepStatus, TaskStatus
 from robot_platform.inference.config import SchedulerConfig
@@ -74,7 +75,7 @@ def test_text_plan_visits_the_eastern_wing() -> None:
             plan=None,
             request_id=uuid4(),
         )
-        assert accepted.response == ACCEPTANCE_PHRASE
+        assert accepted.response == _RESPONSE[Intent.ACTION]
         assert accepted.task is not None
         drive = stack.application.drive
         assert drive is not None
@@ -145,7 +146,7 @@ def test_text_http_uses_the_model_only_without_a_plan() -> None:
             json={"text": "готовый план", "plan": _WING},
         )
         assert supplied.status_code == 202
-        assert supplied.json()["response"] == ACCEPTANCE_PHRASE
+        assert supplied.json()["response"] == _RESPONSE[Intent.ACTION]
         assert backend.calls == 1
         task_id = supplied.json()["task_id"]
         client.post(f"/api/v1/tasks/{task_id}/cancel")
@@ -161,10 +162,12 @@ def test_text_http_uses_the_model_only_without_a_plan() -> None:
             json={"text": "Inspect the eastern wing and return to base."},
         )
         assert asked.status_code == 202
-        assert asked.json()["response"] == ACCEPTANCE_PHRASE
+        assert asked.json()["response"] == _RESPONSE[Intent.ACTION]
         assert backend.calls == 2
         metrics = client.get("/api/v1/metrics").json()
         assert metrics["inference_s"] is not None
+        assert metrics["inference_queue_length"] == 0
+        assert metrics["inference_queue_wait_s"] is not None
 
 
 def test_two_bad_generations_do_not_create_a_task() -> None:

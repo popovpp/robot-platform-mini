@@ -73,7 +73,7 @@ def test_guard_does_not_depend_on_the_simulator_class() -> None:
 
 
 def test_clarification_returns_the_question_without_a_task() -> None:
-    """CLARIFICATION не создаёт задачу и отдаёт вопрос оператору."""
+    """CLARIFICATION не создаёт задачу и отдаёт вопрос в своём поле."""
 
     async def run() -> None:
         stack = build_manual_stack(ROOT, mode="manual")
@@ -88,14 +88,14 @@ def test_clarification_returns_the_question_without_a_task() -> None:
         )
         assert accepted.task is None
         assert accepted.clarification_question == "куда ехать?"
-        assert accepted.response == "куда ехать?"
+        assert accepted.response == "Уточняющий вопрос"
         assert stack.application.tasks == []
 
     asyncio.run(run())
 
 
 def test_initialize_does_not_start_a_task() -> None:
-    """INITIALIZE не создаёт задачу, не ставит latch и не отдаёт фразу приёма."""
+    """INITIALIZE не создаёт задачу, не ставит latch и отвечает фразой прогрева."""
 
     async def run() -> None:
         stack = build_manual_stack(ROOT, mode="manual")
@@ -109,7 +109,7 @@ def test_initialize_does_not_start_a_task() -> None:
             description="Warm up",
         )
         assert accepted.task is None
-        assert accepted.response is None
+        assert accepted.response == "Прогрев модели"
         assert stack.application.tasks == []
         assert stack.safety.latched is False
 
@@ -136,6 +136,12 @@ def test_explicit_stop_latches_without_a_task() -> None:
             {"intent": "STOP", "actions": [], "clarification_question": None}
         )
         assert task is None
+        accepted = await stack.application.open_command(
+            {"intent": "STOP", "actions": [], "clarification_question": None},
+            description="стоп",
+        )
+        assert accepted.task is None
+        assert accepted.response == "Немедленная остановка"
         assert stack.application.tasks == []
         assert stack.safety.latched
         state = await stack.adapter.get_state()

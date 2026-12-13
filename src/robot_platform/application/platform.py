@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from robot_platform.adapters.simulator_adapter import SimulatorAdapter
 from robot_platform.application.fixed_plan import (
+    FixedPlan,
     Intent,
     _finish_cancelled,
     _finish_failed,
@@ -41,10 +42,13 @@ from robot_platform.navigation.service import NavigationService
 from robot_platform.safety.guard import SafetyGuard
 
 _TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
-_IMMEDIATE = {Intent.CLARIFICATION}
 
-
-ACCEPTANCE_PHRASE = "Задача принята."
+_RESPONSE = {
+    Intent.ACTION: "Задача принята.",
+    Intent.CLARIFICATION: "Уточняющий вопрос",
+    Intent.STOP: "Немедленная остановка",
+    Intent.INITIALIZE: "Прогрев модели",
+}
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,14 @@ class AcceptedCommand:
     intent: str
     clarification_question: str | None
     response: str | None = None
+
+
+def _accepted(plan: FixedPlan, task: Task | None = None) -> AcceptedCommand:
+    """Собирает ответ: фраза берётся по intent, вопрос остаётся в своём поле."""
+    question = (
+        plan.clarification_question if plan.intent is Intent.CLARIFICATION else None
+    )
+    return AcceptedCommand(task, plan.intent.value, question, _RESPONSE[plan.intent])
 
 
 class Application:
@@ -129,18 +141,10 @@ class Application:
             raise DomainError("TASK_CONFLICT")
         plan = parse_fixed_plan(payload)
         validate_fixed_plan(plan, self._world)
-        if plan.intent is Intent.INITIALIZE:
-            return AcceptedCommand(None, plan.intent.value, None)
-        if plan.intent in _IMMEDIATE:
-            return AcceptedCommand(
-                None,
-                plan.intent.value,
-                plan.clarification_question,
-                plan.clarification_question,
-            )
         if plan.intent is Intent.STOP:
             await self.emergency_stop()
-            return AcceptedCommand(None, Intent.STOP.value, None)
+        if plan.intent is not Intent.ACTION:
+            return _accepted(plan)
         if on_visit is not None:
             self._on_visit = on_visit
         if before_motion is not None:
@@ -172,14 +176,15 @@ class Application:
         self._remember_drive(drive)
         await asyncio.wait_for(ready.wait(), timeout=5)
         task = holder["task"]
+        phrase = _RESPONSE[plan.intent]
         log_json(
             "application",
-            ACCEPTANCE_PHRASE,
+            phrase,
             request_id=request_id,
             task_id=task.task_id,
-            response=ACCEPTANCE_PHRASE,
+            response=phrase,
         )
-        return AcceptedCommand(task, plan.intent.value, None, ACCEPTANCE_PHRASE)
+        return _accepted(plan, task)
 
     async def open_navigation(
         self,
