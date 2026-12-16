@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -38,6 +39,7 @@ class SafetyGuard:
         self._latched = False
         self._reason: str | None = None
         self._battery_warned = False
+        self._lidar_listener: Callable[[], None] | None = None
 
     @property
     def latched(self) -> bool:
@@ -60,8 +62,13 @@ class SafetyGuard:
         age = now - reading.simulation_timestamp
         return age > self._config.lidar_max_age_simulation_s
 
+    def set_lidar_listener(self, listener: Callable[[], None]) -> None:
+        """Назначает уведомление о первой фиксации отказа LiDAR."""
+        self._lidar_listener = listener
+
     def engage(self, reason: str) -> None:
         """Ставит latch и гасит скорость. Событие пишется только после этого."""
+        repeat = self._latched and self._reason == reason
         self._latched = True
         self._reason = reason
         self._port.engage_stop(reason)
@@ -69,6 +76,8 @@ class SafetyGuard:
             self._publish("collision", reason=reason)
         elif reason == "lidar":
             self._publish("lidar", reason=reason)
+            if not repeat and self._lidar_listener is not None:
+                self._lidar_listener()
         self._publish("latch", reason=reason)
 
     def observe(self) -> None:

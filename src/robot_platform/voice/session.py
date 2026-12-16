@@ -12,6 +12,7 @@ from typing import Any
 from robot_platform.application.fixed_plan import Intent
 from robot_platform.application.logging import log_json
 from robot_platform.application.platform import _RESPONSE, spoken_for
+from robot_platform.domain.errors import DomainError, PlanRejected
 from robot_platform.domain.task import TaskSource, TaskStatus
 from robot_platform.inference.scheduler import (
     PRIORITY_ASR,
@@ -35,6 +36,7 @@ from robot_platform.voice.segmenter import Segmenter
 
 _JOB_S = 120.0
 _INVALID_COMMAND = "Invald command"
+_INVALID_JSON = "Ivalid command json object"
 _TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
 
@@ -87,6 +89,7 @@ class VoiceSession:
         self._notice: str | None = None
         self._voiced_notice: str | None = None
         self._playing = False
+        self._mouth = asyncio.Lock()
         self._abort = threading.Event()
         self._stream: Any = None
         self._listen: asyncio.Task[None] | None = None
@@ -240,7 +243,7 @@ class VoiceSession:
         self.asr_s = time.perf_counter() - started
         if segment < self._segment or not isinstance(text, str):
             return
-        phrase = text.strip()
+        phrase = _normalize_phrase(text)
         if not phrase:
             return
         kind = command_kind(phrase)
@@ -249,6 +252,12 @@ class VoiceSession:
             return
         if kind == "repeat":
             await self._play_cached(self.epoch)
+            return
+        if kind == "cancel":
+            await self._cancel_phrase()
+            return
+        if kind == "unlock":
+            await self._unlock()
             return
         if not mentions_command(phrase, self._terms):
             log_json("voice", "неверная команда", phrase=phrase)
@@ -282,12 +291,57 @@ class VoiceSession:
             if course != self._course:
                 return
             await self._speak(spoken_for(accepted), self.epoch, store=True)
+        except PlanRejected as exc:
+            log_json("voice", "неверный json плана", phrase=phrase, error=str(exc))
+            await self._speak(_INVALID_JSON, self.epoch, store=True)
+            return
         except Exception:  # noqa: BLE001
             return
         finally:
             if self._command == course:
                 self._command = None
             await self._flush()
+
+    async def _cancel_phrase(self) -> None:
+        """Просит отмену текущей задачи и произносит её уведомление.
+
+        В модель фраза не идёт. Новая задача не открывается.
+        """
+        self._course += 1
+        course = self._course
+        self._scheduler.drop_pending(priority=PRIORITY_LLM)
+        task = getattr(self.application, "task", None)
+        running = task is not None and task.status not in _TERMINAL
+        if not running:
+            return
+        self._cut_playback()
+        self._command = course
+        try:
+            await self._cancel_motion()
+            await self._speak_cancellation(course, task)
+        finally:
+            if self._command == course:
+                self._command = None
+            await self._flush()
+
+    async def _unlock(self) -> None:
+        """Снимает latch команды stop и сразу произносит уведомление.
+
+        В модель фраза не идёт. Речь ждёт закрытия уже открытого клипа.
+        """
+        self._course += 1
+        self._scheduler.drop_pending(priority=PRIORITY_LLM)
+        unlock = getattr(self.application, "unlock", None)
+        if unlock is None:
+            return
+        try:
+            notice = unlock()
+        except DomainError as exc:
+            log_json("voice", "блокировка не снята", error=str(exc))
+            return
+        if not isinstance(notice, str) or not notice:
+            return
+        await self._speak(notice, self.epoch, store=True)
 
     async def _stop(self) -> None:
         """Снимает ожидающие заявки и ставит latch. В модель не идёт."""
@@ -375,15 +429,18 @@ class VoiceSession:
         await self._flush()
 
     async def _play(self, clip: Clip, epoch: int) -> None:
-        """Воспроизводит клип, пока ход тот же."""
-        self._abort.clear()
-        self._playing = True
-        try:
-            await asyncio.to_thread(
-                self._play_clip, clip, epoch, lambda: self.epoch, self._abort
-            )
-        finally:
-            self._playing = False
+        """Ждёт закрытия предыдущего клипа и играет этот, пока ход тот же."""
+        async with self._mouth:
+            if epoch != self.epoch:
+                return
+            self._abort.clear()
+            self._playing = True
+            try:
+                await asyncio.to_thread(
+                    self._play_clip, clip, epoch, lambda: self.epoch, self._abort
+                )
+            finally:
+                self._playing = False
 
     async def _flush(self) -> None:
         """Произносит уведомление задачи после текущей реплики."""
@@ -402,6 +459,12 @@ class VoiceSession:
     def _deadline(self) -> float:
         """Общий запас на один вызов ASR или TTS."""
         return asyncio.get_running_loop().time() + _JOB_S
+
+
+def _normalize_phrase(text: str) -> str:
+    """Убирает запятые и точки и приводит фразу к нижнему регистру."""
+    cleaned = text.strip().casefold().replace(",", "").replace(".", "")
+    return " ".join(cleaned.split())
 
 
 def startup_line(plan: dict[str, Any] | None) -> str | None:

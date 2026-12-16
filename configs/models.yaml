@@ -30,7 +30,7 @@ asr:
   # Потоки распознавания.
   cpu_threads: 2
   # Ширина луча декодера.
-  beam_size: 1
+  beam_size: 3
   # Язык распознавания.
   language: en
 tts:

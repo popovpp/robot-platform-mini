@@ -1,4 +1,4 @@
-"""Планировщик текста: ремонт по ошибке валидатора и отказ после двух попыток."""
+"""Планировщик текста: один запрос и отказ после неудачного JSON."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from robot_platform.application.fixed_plan import Intent
 from robot_platform.application.platform import _RESPONSE
 from robot_platform.composition import ManualStack, build_manual_stack
 from robot_platform.domain.errors import DomainError, InferenceUnavailable, PlanRejected
+from robot_platform.domain.task import TaskStatus
 from robot_platform.inference.backend import TextBackend
 from robot_platform.inference.config import SchedulerConfig
 from robot_platform.inference.scheduler import Scheduler
@@ -52,15 +53,44 @@ class ScriptedBackend:
             return ""
         return self._replies.pop(0)
 
-    def warmup(self) -> None:
-        """Прогрев не тратит заготовленные ответы."""
-
     def close(self) -> None:
         """Закрывать нечего."""
 
 
-def test_second_prompt_carries_the_validator_error() -> None:
-    """Вторая генерация — новый промпт с ошибкой, skills и отклонённым JSON."""
+def test_wrong_intent_is_logged_with_the_allowed_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Недопустимый intent пишется в журнал вместе со списком допустимых."""
+    bad = json.dumps(
+        {
+            "intent": "ACTON",
+            "actions": [],
+            "clarification_question": None,
+        }
+    )
+    backend = ScriptedBackend([bad])
+
+    async def run() -> None:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        try:
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Navigate to near base and return to base.")
+        finally:
+            await scheduler.shutdown(1)
+
+    with caplog.at_level("INFO", logger="robot_platform.agent"):
+        asyncio.run(run())
+    logged = " ".join(str(getattr(record, "fields", {})) for record in caplog.records)
+    assert "invalid intent 'ACTON'" in logged
+    assert (
+        "Allowed intents: ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN." in logged
+    )
+
+
+def test_invalid_plan_is_rejected_after_one_generation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Неудачный JSON не уходит на второй запрос, ошибка пишется в журнал."""
     bad = json.dumps(
         {
             "intent": "ACTION",
@@ -70,29 +100,25 @@ def test_second_prompt_carries_the_validator_error() -> None:
     )
     backend = ScriptedBackend([bad, json.dumps(_HOP)])
 
-    async def run() -> dict[str, object]:
+    async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            return await planner.plan("Navigate to near base and return to base.")
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
 
-    payload = asyncio.run(run())
-    assert payload["intent"] == "ACTION"
-    assert len(backend.prompts) == 2
-    repair = backend.prompts[1]
-    assert repair.startswith("The previous answer was rejected")
-    assert "unknown skill inspect_wing" in repair
-    assert "Allowed skills:" in repair
-    assert "near_base" in repair
-    assert "Navigate to near base and return to base." in repair
-    assert "Return one JSON object" not in repair
-    assert "Parameter templates:" in repair
-    assert '{"area_id": "<area>"}' in repair
+    with caplog.at_level("INFO", logger="robot_platform.agent"):
+        asyncio.run(run())
+    assert len(backend.prompts) == 1
+    assert any(
+        "unknown skill inspect_wing" in str(getattr(record, "fields", {}))
+        for record in caplog.records
+    )
 
 
 def test_prompts_name_parameter_placeholders_and_expected_keys() -> None:
-    """Первый промпт даёт плейсхолдеры, второй — ключи отклонённого skill."""
+    """Промпт даёт плейсхолдеры. Неверный JSON отклоняется одним запросом."""
     bad = json.dumps(
         {
             "intent": "ACTION",
@@ -121,30 +147,25 @@ def test_prompts_name_parameter_placeholders_and_expected_keys() -> None:
     async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            await planner.plan("Inspect the eastern wing and return to base.")
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Inspect the eastern wing and return to base.")
         finally:
             await scheduler.shutdown(1)
 
     asyncio.run(run())
+    assert len(backend.prompts) == 1
     first = backend.prompts[0]
     assert '{"area_id": "<area>"}' in first
     assert '{"waypoint_id": "<waypoint>"}' in first
     assert '{"task_id": "<id>"}' in first
     assert "other skills: parameters {}" in first
-    assert "intent is one of ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN." in first
+    assert "intent must be one of ACTION, INITIALIZE, CLARIFICATION, UNKNOWN." in first
     assert "Never add navigate_to_waypoint before or after inspect_area" in first
     assert '"area_id": "eastern_wing"' not in first
-    repair = backend.prompts[1]
-    assert "invalid parameters for inspect_area" in repair
-    assert "Expected keys:" in repair
-    assert 'inspect_area: parameters {"area_id": "<area>"}' in repair
-    assert "return_to_base: parameters {}" in repair
-    assert "Return one JSON object" not in repair
-    assert "ACTION EXTRACTION RULES" not in repair
 
 
 def test_two_failures_reject_the_plan() -> None:
-    """Две неудачи не оставляют задачу."""
+    """Один неудачный ответ не оставляет задачу и не запрашивает модель снова."""
     bad = "это не json"
     backend = ScriptedBackend([bad, bad])
     stack = build_manual_stack(ROOT, mode="manual")
@@ -165,31 +186,37 @@ def test_two_failures_reject_the_plan() -> None:
 
     asyncio.run(run())
     assert stack.application.task is None
-    assert len(backend.prompts) == 2
+    assert len(backend.prompts) == 1
 
 
-def test_unknown_intent_is_repaired_like_a_validation_error() -> None:
-    """UNKNOWN отклоняется и уходит во вторую генерацию, как ошибка валидатора."""
+def test_unknown_intent_is_rejected_without_a_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """UNKNOWN отклоняется одним запросом, ошибка попадает в журнал."""
     unknown = json.dumps(
         {"intent": "UNKNOWN", "actions": [], "clarification_question": None}
     )
     backend = ScriptedBackend([unknown, json.dumps(_HOP)])
 
-    async def run() -> dict[str, object]:
+    async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            return await planner.plan("Navigate to near base and return to base.")
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
 
-    payload = asyncio.run(run())
-    assert payload == _HOP
-    assert len(backend.prompts) == 2
-    assert "UNKNOWN cannot be interpreted" in backend.prompts[1]
+    with caplog.at_level("INFO", logger="robot_platform.agent"):
+        asyncio.run(run())
+    assert len(backend.prompts) == 1
+    assert any(
+        "UNKNOWN cannot be interpreted" in str(getattr(record, "fields", {}))
+        for record in caplog.records
+    )
 
 
-def test_action_stop_robot_is_repaired_with_that_error() -> None:
-    """ACTION и stop_robot отклоняются, вторая генерация получает эту ошибку."""
+def test_action_stop_robot_is_rejected_without_a_retry() -> None:
+    """ACTION и stop_robot отклоняются одним запросом."""
     bad = json.dumps(
         {
             "intent": "ACTION",
@@ -206,17 +233,48 @@ def test_action_stop_robot_is_repaired_with_that_error() -> None:
     )
     backend = ScriptedBackend([bad, stopped])
 
-    async def run() -> dict[str, object]:
+    async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            return await planner.plan("Stop the robot immediately.")
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Stop the robot immediately.")
         finally:
             await scheduler.shutdown(1)
 
-    payload = asyncio.run(run())
-    assert payload["intent"] == "STOP"
-    assert len(backend.prompts) == 2
-    assert "stop_robot must be the only action in a STOP plan" in backend.prompts[1]
+    asyncio.run(run())
+    assert len(backend.prompts) == 1
+
+
+def test_warm_up_logs_its_start_and_finish(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Прогрев пишет заметные строки начала и завершения."""
+    ready = json.dumps(
+        {
+            "intent": "INITIALIZE",
+            "actions": [{"skill": "warm_up", "parameters": {}}],
+            "clarification_question": None,
+        }
+    )
+    backend = ScriptedBackend([ready])
+
+    async def run() -> None:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        try:
+            plan = await planner.warm_up()
+        finally:
+            await scheduler.shutdown(1)
+        assert plan is not None
+        assert plan["intent"] == "INITIALIZE"
+
+    with caplog.at_level("INFO", logger="robot_platform.agent"):
+        asyncio.run(run())
+    messages = [record.getMessage() for record in caplog.records]
+    assert "=== прогрев начат ===" in messages
+    assert "=== прогрев завершён ===" in messages
+    assert any(
+        getattr(record, "fields", {}).get("status") == "ok" for record in caplog.records
+    )
 
 
 def test_initialize_is_accepted_without_a_second_generation() -> None:
@@ -263,7 +321,7 @@ def test_invalid_initialize_is_rejected_without_a_retry() -> None:
 
 
 def test_two_unknown_replies_reject_the_plan() -> None:
-    """Два ответа UNKNOWN исчерпывают повторы и задачу не создают."""
+    """Ответ UNKNOWN отклоняется одним запросом и задачу не создаёт."""
     unknown = json.dumps(
         {"intent": "UNKNOWN", "actions": [], "clarification_question": None}
     )
@@ -286,7 +344,7 @@ def test_two_unknown_replies_reject_the_plan() -> None:
 
     asyncio.run(run())
     assert stack.application.task is None
-    assert len(backend.prompts) == 2
+    assert len(backend.prompts) == 1
 
 
 def test_markdown_fence_is_accepted_once() -> None:
@@ -306,8 +364,10 @@ def test_markdown_fence_is_accepted_once() -> None:
     assert len(backend.prompts) == 1
 
 
-def test_seventh_action_is_rejected_and_can_be_repaired() -> None:
-    """План длиннее шести действий отклоняется и попадает в текст ремонта."""
+def test_seventh_action_is_rejected_and_can_be_repaired(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """План длиннее шести действий отклоняется одним запросом, ошибка в журнале."""
     too_long = {
         "intent": "ACTION",
         "actions": [
@@ -324,13 +384,18 @@ def test_seventh_action_is_rejected_and_can_be_repaired() -> None:
     async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            payload = await planner.plan("Navigate to near base and return to base.")
+            with pytest.raises(PlanRejected, match="не прошёл проверку"):
+                await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
-        assert payload == _HOP
 
-    asyncio.run(run())
-    assert "more than 6 actions" in backend.prompts[1]
+    with caplog.at_level("INFO", logger="robot_platform.agent"):
+        asyncio.run(run())
+    assert len(backend.prompts) == 1
+    assert any(
+        "more than 6 actions" in str(getattr(record, "fields", {}))
+        for record in caplog.records
+    )
 
 
 def test_shared_budget_skips_the_repair_when_time_is_gone() -> None:
@@ -367,9 +432,6 @@ def test_latch_during_inference_does_not_register_motion() -> None:
             self.release.wait()
             return json.dumps(_HOP)
 
-        def warmup(self) -> None:
-            """Прогрев не блокируется."""
-
         def close(self) -> None:
             """Выгружать нечего."""
 
@@ -400,6 +462,144 @@ def test_latch_during_inference_does_not_register_motion() -> None:
     asyncio.run(run())
     assert stack.application.task is None
     assert stack.application.tasks == []
+
+
+def test_cancel_phrase_stops_the_running_task_without_the_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Набранная отмена гасит текущую поездку. Модель эту фразу не видит."""
+    backend = ScriptedBackend([json.dumps(_HOP)])
+    stack = build_manual_stack(ROOT, mode="manual")
+
+    async def run() -> None:
+        await stack.adapter.connect()
+        stack.gate.arm()
+        planner, scheduler = _planner(backend, timeout_s=5)
+        wired = _with_planner(stack, planner, scheduler)
+        try:
+            started = await accept_command(
+                wired,
+                text="go to near base",
+                plan=_HOP,
+                request_id=None,
+            )
+            assert started.task is not None
+            cancelled = await accept_command(
+                wired,
+                text="Cancel, current task.",
+                plan=None,
+                request_id=None,
+            )
+            assert cancelled.task is started.task
+            assert cancelled.response == "Task cancelled."
+            drive = wired.application.drive
+            assert drive is not None
+            for _ in range(30):
+                if drive.done():
+                    break
+                if wired.gate.waiting:
+                    wired.adapter.step()
+                    await wired.adapter.pace()
+                    wired.gate.release()
+                await asyncio.sleep(0)
+            await drive
+            assert started.task.status is TaskStatus.CANCELLED
+            assert started.task.notice == "Task cancelled."
+        finally:
+            await scheduler.shutdown(1)
+
+    with caplog.at_level("INFO", logger="robot_platform.application"):
+        asyncio.run(run())
+    assert backend.prompts == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert "cancel" in messages
+    assert "task terminal" in messages
+
+
+def test_unlock_phrase_releases_the_latch_without_the_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Набранный unlock снимает блокировку stop. Модель эту фразу не видит."""
+    backend = ScriptedBackend([json.dumps(_HOP)])
+    stack = build_manual_stack(ROOT, mode="manual")
+
+    async def run() -> None:
+        await stack.adapter.connect()
+        await stack.application.emergency_stop()
+        assert stack.safety.latched
+        planner, scheduler = _planner(backend, timeout_s=5)
+        wired = _with_planner(stack, planner, scheduler)
+        try:
+            accepted = await accept_command(
+                wired,
+                text="Unlock.",
+                plan=None,
+                request_id=None,
+            )
+        finally:
+            await scheduler.shutdown(1)
+        assert accepted.task is None
+        assert accepted.response == "Lock released."
+        assert stack.safety.latched is False
+        assert stack.application.task is None
+
+    with caplog.at_level("INFO", logger="robot_platform.application"):
+        asyncio.run(run())
+    assert backend.prompts == []
+    assert any(record.getMessage() == "Lock released." for record in caplog.records)
+
+
+def test_unlock_phrase_logs_nothing_when_reset_is_refused() -> None:
+    """Отказ Safety не пишет уведомление и модель не вызывает."""
+    backend = ScriptedBackend([json.dumps(_HOP)])
+    stack = build_manual_stack(ROOT, mode="manual")
+
+    async def run() -> None:
+        await stack.adapter.connect()
+        stack.simulator.set_lidar_failed(True)
+        stack.safety.engage("lidar")
+        planner, scheduler = _planner(backend, timeout_s=5)
+        wired = _with_planner(stack, planner, scheduler)
+        try:
+            with pytest.raises(DomainError, match="LiDAR"):
+                await accept_command(
+                    wired,
+                    text="unlock",
+                    plan=None,
+                    request_id=None,
+                )
+        finally:
+            await scheduler.shutdown(1)
+        assert stack.safety.latched is True
+        assert stack.application.task is None
+
+    asyncio.run(run())
+    assert backend.prompts == []
+
+
+def test_cancel_phrase_without_a_task_does_not_call_the_model() -> None:
+    """Без активной задачи фраза отмены модель не вызывает и запись не пишет."""
+    backend = ScriptedBackend([json.dumps(_HOP)])
+    stack = build_manual_stack(ROOT, mode="manual")
+
+    async def run() -> None:
+        planner, scheduler = _planner(backend, timeout_s=5)
+        wired = _with_planner(stack, planner, scheduler)
+        try:
+            accepted = await accept_command(
+                wired,
+                text="cancel current task",
+                plan=None,
+                request_id=None,
+            )
+        finally:
+            await scheduler.shutdown(1)
+        assert accepted.task is None
+        assert accepted.response is None
+        assert stack.application.task is None
+
+    asyncio.run(run())
+    assert backend.prompts == []
 
 
 def test_supplied_plan_skips_the_model() -> None:

@@ -173,9 +173,6 @@ class _CountingBackend:
         finally:
             self.durations.append(time.perf_counter() - started)
 
-    def warmup(self) -> None:
-        """Прогрев уже сделан при загрузке."""
-
     def close(self) -> None:
         """Закрытие остаётся у ModelManager."""
 

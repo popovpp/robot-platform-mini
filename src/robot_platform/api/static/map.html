@@ -5,17 +5,40 @@
   <title>Карта площадки</title>
   <style>
     body { margin: 0; background: #10140f; color: #e7efe4; font: 16px sans-serif; }
-    #caption { padding: 12px 16px; }
+    #caption { padding: 12px 16px; display: flex; gap: 24px; align-items: center; }
+    #caption label { display: flex; gap: 8px; align-items: center; }
     canvas { display: block; margin: 0 16px 16px; background: #1b241c; max-width: calc(100vw - 32px); height: auto; }
   </style>
 </head>
 <body>
-  <div id="caption">motion_state=… latch=… lidar_status=…</div>
+  <div id="caption">
+    <span id="status">motion_state=… latch=… lidar_status=…</span>
+    <label><input id="lidar-failed" type="checkbox"> Lidar failed</label>
+  </div>
   <canvas id="view" width="720" height="512"></canvas>
   <script>
     const worldUrl = "/api/v1/simulation/world";
     const stateUrl = "/api/v1/robots/inspection_robot_01/state";
-    const caption = document.getElementById("caption");
+    const status = document.getElementById("status");
+    const lidarBox = document.getElementById("lidar-failed");
+    const faultUrl = "/api/v1/simulation/faults";
+    let faultRequest = false;
+
+    lidarBox.addEventListener("change", () => {
+      const enabled = lidarBox.checked;
+      faultRequest = true;
+      fetch(faultUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sensor_id: "lidar",
+          fault_type: "sensor_failure",
+          enabled: enabled,
+        }),
+      }).finally(() => {
+        faultRequest = false;
+      });
+    });
     const canvas = document.getElementById("view");
     const pen = canvas.getContext("2d");
     const trail = [];
@@ -82,7 +105,10 @@
       pen.arc(sx(world, state.pose.x), sy(world, state.pose.y), Math.max(radius, 3), 0, Math.PI * 2);
       pen.fill();
       const latch = state.latched ? "true" : "false";
-      caption.textContent = "motion_state=" + state.motion_state + " latch=" + latch + " lidar_status=" + state.lidar_status;
+      status.textContent = "motion_state=" + state.motion_state + " latch=" + latch + " lidar_status=" + state.lidar_status;
+      if (!faultRequest) {
+        lidarBox.checked = state.lidar_status === "FAILED";
+      }
     }
 
     async function refresh() {

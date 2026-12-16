@@ -280,9 +280,35 @@ def test_routes_statuses_and_error_shape() -> None:
         page = client.get("/map")
         assert page.status_code == 200
         assert "text/html" in page.headers["content-type"]
-        for token in ("/stop", "/faults", "/navigation", "/command", "/step"):
+        for token in ("/stop", "/navigation", "/command", "/step"):
             assert token not in page.text
+        assert 'id="lidar-failed"' in page.text
+        assert "/api/v1/simulation/faults" in page.text
         assert world_url_present(page.text)
+
+
+def test_prompt_and_vocabulary_are_plain_text() -> None:
+    """Промпт и словарь распознавания отдаются текстом с живыми переносами строк."""
+    app = create_app(build_manual_stack(ROOT, mode="manual"))
+    with TestClient(app) as client:
+        prompt = client.get("/api/v1/agent/prompt", params={"text": "return to base"})
+        assert prompt.status_code == 200
+        assert prompt.headers["content-type"].startswith("text/plain")
+        assert "\nCommand: return to base" in prompt.text
+        assert "\\n" not in prompt.text
+        empty = client.get("/api/v1/agent/prompt")
+        assert empty.status_code == 200
+        assert empty.text.endswith("Command: ")
+        vocabulary = client.get("/api/v1/agent/recognition-vocabulary")
+        assert vocabulary.status_code == 200
+        assert vocabulary.headers["content-type"].startswith("text/plain")
+        assert "Robot command vocabulary:" in vocabulary.text
+        assert "\nCommon commands:\n" in vocabulary.text
+        schema = client.get("/openapi.json").json()
+        for path in ("/api/v1/agent/prompt", "/api/v1/agent/recognition-vocabulary"):
+            content = schema["paths"][path]["get"]["responses"]["200"]["content"]
+            assert "text/plain" in content
+            assert content["text/plain"]["schema"]["type"] == "string"
 
 
 def test_missing_map_does_not_block_readiness(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Две генерации плана. Вторая получает ошибку валидатора, а не тот же промпт."""
+"""Одна генерация плана. Неудачный JSON отклоняется и пишется в журнал."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from robot_platform.application.fixed_plan import (
+    Intent,
     parse_fixed_plan,
     validate_fixed_plan,
 )
@@ -18,6 +19,7 @@ from robot_platform.domain.errors import DomainError, InferenceUnavailable, Plan
 from robot_platform.domain.world import World
 from robot_platform.inference.scheduler import PRIORITY_LLM, Scheduler
 from robot_platform.skills.registry import SkillSpec, skill_registry
+from robot_platform.voice.route import command_kind
 
 _MAX_ACTIONS = 6
 WARMUP_COMMAND = "Warm up"
@@ -28,117 +30,107 @@ _PLACEHOLDER = {
     "task_id": "<id>",
 }
 
-MAIN_PROMPT = (
-    """
-ACTION EXTRACTION RULES:
 
-Extract only actions explicitly requested by the user.
+_RULES_BEFORE = """
+ACTION EXTRACTION:
 
-Do not create additional actions to help, prepare, complete,
-or improve the requested task.
+Identify every operation explicitly requested by the user.
 
-Do not infer intermediate navigation steps.
+For each requested operation:
+- Map it to the corresponding registered skill.
+- Extract its required parameters.
+- Create exactly one action for that operation.
 
-Find all the actions that are explicitly contained in the command.
-Make json object with all the actions.
+MULTIPLE ACTIONS:
+- A command may request multiple independent operations.
+- Each operation MUST have its own action in the actions array.
+- Preserve the order in which operations are requested.
+- Words such as "and", "then", and "after that" can connect multiple operations.
+- Do not omit an operation because another skill performs related internal work.
 
-Skill mapping:
-- Inspect an area -> inspect_area
-- Return to base -> return_to_base
-- Get robot state -> get_robot_state
-- Get battery status -> get_battery_status
-- Navigate to waypoint -> navigate_to_waypoint
-- Return to base -> return_to_base
-- Stop robot -> stop_robot
-- Get task status -> get_task_status
-- Cancel current task -> cancel_current_task
-- Go to a named waypoint -> navigate_to_waypoint
-- Warm up -> warm_up
+Do not invent actions, intermediate navigation steps, or preparation steps.
+A location, area, or waypoint is a parameter, not an action.
+"""
 
-Areas mapping:
-- Eastern wing -> eastern_wing
-- North yard -> north_yard
-- Central block -> central_block
-- Western wing -> western_wing
-
-Waypoints mapping:
-- Base -> base
-- Near base -> near_base
-- Eastern entrance -> eastern_entrance
-- Eastern waypoint 1 -> eastern_waypoint_1
-- Eastern waypoint 2 -> eastern_waypoint_2
-- Eastern waypoint 3 -> eastern_waypoint_3
-
+_RULES_AFTER = """
 INTENT CLASSIFICATION:
 
-Classify the command using these rules in the exact order:
+Classify the command using these rules in this exact order:
 
-1. If the user explicitly requests an immediate robot stop:
-   - intent = "STOP"
-   - actions = [{"skill": "stop_robot", "parameters": {}}]
-   - clarification_question = null
+1. WARM UP:
+   intent = "INITIALIZE"
+   actions = [{"skill": "warm_up", "parameters": {}}]
+   clarification_question = null
 
-2. If the user requests a warm up:
-   - intent = "INITIALIZE"
-   - actions = [{"skill": "warm_up", "parameters": {}}]
-   - clarification_question = null
+2. EXECUTABLE OPERATIONS:
+   If one or more executable skills are explicitly requested:
+   intent = "ACTION"
+   actions = all corresponding actions in the user's original order
+   clarification_question = null
 
-3. If the user requests one or more executable skills,
-   and the command is not an immediate stop and not a warm up:
-   - intent = "ACTION"
-   - actions contains all explicitly requested skills
-   - clarification_question = null
+3. INSUFFICIENT INFORMATION:
+   If an operation or its required target cannot be determined:
+   intent = "CLARIFICATION"
+   actions = []
+   clarification_question = one specific question
 
-4. If the requested action or its target cannot be determined:
-   - intent = "CLARIFICATION"
-   - actions = []
-   - clarification_question contains one specific question
+4. UNRECOGNIZED COMMAND:
+   intent = "UNKNOWN"
+   actions = []
+   clarification_question = null
 
-5. If the command cannot be interpreted:
-   - intent = "UNKNOWN"
-   - actions = []
-   - clarification_question = null
-
-IMPORTANT:
-- STOP is a separate intent, not an ACTION.
-- stop_robot must never appear in an ACTION plan.
-- STOP must contain exactly one stop_robot action.
-- Never classify an immediate stop command as ACTION.
-- Do not ask for clarification for an explicit stop command.
-- inspect_area already handles navigation inside the area.
-- return_to_base is a complete action by itself.
+SKILL RULES:
+- inspect_area handles navigation inside the area.
+- return_to_base is a complete action.
 - Never add navigate_to_waypoint before or after inspect_area
   unless the user explicitly requests a waypoint.
-- Never add actions that are not explicitly requested.
-- intent is a category, NOT a skill name.
-- Never put a skill name or user command in intent.
+- A request to inspect an area and then return to base
+  requires TWO actions:
+  1. inspect_area
+  2. return_to_base
 
-Output:
-- Preserve the user's action order.
+OUTPUT:
+- intent must be one of ACTION, INITIALIZE, CLARIFICATION, UNKNOWN.
+- Each action must contain skill and parameters.
+- For ACTION, include every explicitly requested operation.
+- Preserve the original operation order.
 - Return exactly one JSON object.
-- Do not add explanations or questions outside the JSON.  
-"""
+- Do not output explanations outside JSON.
+""" + (
     "Fields: intent, actions, clarification_question. "
-    "intent is one of ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN. "
+    "intent is one of ACTION, INITIALIZE, CLARIFICATION, UNKNOWN. "
     "Each action has skill and parameters. "
 )
 
 
+def _mappings(world: World) -> str:
+    """Фразы скилов, зон и точек. Команды без плана в список не входят."""
+    skills = [
+        f"- {alias} -> {spec.name}"
+        for spec in skill_registry().values()
+        for alias in spec.aliases
+        if command_kind(alias) == "plan"
+    ]
+    areas = [
+        f"- {area.area_id.replace('_', ' ').capitalize()} -> {area.area_id}"
+        for area in world.areas
+    ]
+    points = [f"- {point.name} -> {point.waypoint_id}" for point in world.waypoints]
+    return (
+        "Skill mapping:\n"
+        + "\n".join(skills)
+        + "\n\nAreas mapping:\n"
+        + "\n".join(areas)
+        + "\n\nWaypoints mapping:\n"
+        + "\n".join(points)
+        + "\n"
+    )
+
+
 def _request_prompt(text: str, world: World) -> str:
     """Собирает первый промпт: схема, реестр, выбор intent и команда."""
-    return f"{MAIN_PROMPT}{_catalog(world)}\n{_parameter_templates()}\nCommand: {text}"
-
-
-def _repair_prompt(text: str, rejected: str, error: str) -> str:
-    """Собирает новый промпт исправления с ожидаемыми ключами parameters."""
-    return (
-        "The previous answer was rejected and must be fixed.\n"
-        f"Command: {text}\n"
-        f"Rejected JSON: {rejected}\n"
-        f"Validator error: {error}\n"
-        f"{_expected_keys(rejected)}\n"
-        "Return one new JSON plan object and nothing else."
-    )
+    prompt = f"{_RULES_BEFORE}{_mappings(world)}{_RULES_AFTER}"
+    return f"{prompt}{_catalog(world)}\n{_parameter_templates()}\nCommand: {text}"
 
 
 class PlanInvalid(DomainError):
@@ -157,7 +149,7 @@ class TextPlanner:
         timeout_s: float,
         max_actions: int = _MAX_ACTIONS,
     ) -> None:
-        """Запоминает очередь, мир и бюджет обеих генераций вместе."""
+        """Запоминает очередь, мир и бюджет одной генерации."""
         self._scheduler = scheduler
         self._world = world
         self._max_tokens = max_tokens
@@ -165,7 +157,7 @@ class TextPlanner:
         self._max_actions = max_actions
 
     async def plan(self, text: str) -> dict[str, Any]:
-        """Возвращает словарь плана. Две неудачи поднимают PlanRejected."""
+        """Возвращает словарь плана. Неудачный JSON поднимает PlanRejected."""
         self._scheduler.start()
         deadline = asyncio.get_running_loop().time() + self._timeout_s
         raw = await self._scheduler.submit(
@@ -174,45 +166,39 @@ class TextPlanner:
             priority=PRIORITY_LLM,
             deadline=deadline,
         )
-        if _declared_intent(raw) == "INITIALIZE":
-            try:
-                return self._accept(raw)
-            except PlanInvalid as exc:
-                log_json("agent", "план INITIALIZE отклонён", error=str(exc))
-                raise PlanRejected("План не прошёл проверку.") from exc
         try:
             return self._accept(raw)
-        except PlanInvalid as first:
-            repaired = await self._scheduler.submit(
-                _repair_prompt(text, raw, str(first)),
-                max_tokens=self._max_tokens,
-                priority=PRIORITY_LLM,
-                deadline=deadline,
-            )
-            try:
-                return self._accept(repaired)
-            except PlanInvalid as second:
-                log_json(
-                    "agent",
-                    "план отклонён после двух генераций",
-                    error=str(second),
-                )
-                raise PlanRejected("План не прошёл проверку.") from second
+        except PlanInvalid as exc:
+            log_json("agent", "план отклонён", error=str(exc))
+            raise PlanRejected("План не прошёл проверку.") from exc
 
     async def warm_up(self) -> dict[str, Any] | None:
-        """Один запрос «Warm up» заполняет KV-кэш. Задачу не создаёт.
+        """Один запрос «Warm up». Задачу не создаёт.
 
         Ошибка прогрева наружу не поднимается: сервер остаётся доступен.
         None значит, что фразу прогрева произносить не нужно.
         """
+        log_json("agent", "=== прогрев начат ===", command=WARMUP_COMMAND)
         try:
-            return await self.plan(WARMUP_COMMAND)
+            plan = await self.plan(WARMUP_COMMAND)
         except (PlanRejected, InferenceUnavailable) as exc:
-            log_json("agent", "прогрев модели не удался", error=type(exc).__name__)
+            log_json(
+                "agent",
+                "=== прогрев завершён ===",
+                status="failed",
+                error=type(exc).__name__,
+            )
             return None
+        log_json(
+            "agent",
+            "=== прогрев завершён ===",
+            status="ok",
+            intent=str(plan.get("intent")),
+        )
+        return plan
 
     def _accept(self, raw: str) -> dict[str, Any]:
-        """Проверяет один JSON. Ошибка содержит skills и ключи мира."""
+        """Проверяет один JSON. Ошибка содержит intent, skills и ключи мира."""
         try:
             payload = extract_json_object(raw)
             plan = parse_fixed_plan(payload)
@@ -241,18 +227,6 @@ def extract_json_object(text: str) -> Any:
     return value
 
 
-def _declared_intent(raw: str) -> str | None:
-    """Возвращает intent, если ответ — один JSON-объект. Иначе None."""
-    try:
-        payload = extract_json_object(raw)
-    except DomainError:
-        return None
-    intent = payload.get("intent")
-    if isinstance(intent, str):
-        return intent
-    return None
-
-
 def _parameter_templates() -> str:
     """Шаблоны parameters из реестра. Значения — плейсхолдеры, не пример плана."""
     registry = skill_registry()
@@ -278,46 +252,34 @@ def _parameter_shape(spec: SkillSpec) -> str:
     return "{" + fields + "}"
 
 
-def _expected_keys(rejected: str) -> str:
-    """Ключи parameters skills из отклонённого JSON. Иначе все шаблоны."""
-    registry = skill_registry()
-    lines = [
-        f"{name}: parameters {_parameter_shape(registry[name])}"
-        for name in _rejected_skills(rejected)
-        if name in registry
-    ]
-    if not lines:
-        return _parameter_templates()
-    return "Expected keys: " + "; ".join(lines) + "."
-
-
-def _rejected_skills(rejected: str) -> list[str]:
-    """Имена skills из actions, если отклонённый текст — один JSON-объект."""
-    try:
-        payload = extract_json_object(rejected)
-    except DomainError:
-        return []
-    actions = payload.get("actions")
-    if not isinstance(actions, list):
-        return []
-    names: list[str] = []
-    for action in actions:
-        if not isinstance(action, dict):
-            continue
-        skill = action.get("skill")
-        if isinstance(skill, str) and skill not in names:
-            names.append(skill)
-    return names
-
-
 def _explain(exc: BaseException, world: World) -> str:
-    """Добавляет к ошибке валидатора допустимые skills и ключи мира."""
-    return f"{exc} {_catalog(world)}"
+    """Добавляет к ошибке допустимые intent, skills и ключи мира."""
+    received = _received_intent(exc)
+    if received is None:
+        return f"{exc} {_catalog(world)}"
+    return f"invalid intent {received!r}. {exc} {_catalog(world)}"
+
+
+def _received_intent(exc: BaseException) -> str | None:
+    """Возвращает недопустимое значение intent из ошибки разбора."""
+    if not isinstance(exc, ValidationError):
+        return None
+    for item in exc.errors():
+        if "intent" not in item.get("loc", ()):
+            continue
+        value = item.get("input")
+        if isinstance(value, str):
+            return value
+    return None
 
 
 def _catalog(world: World) -> str:
-    """Перечисляет реестр skills, точки и зоны текущего мира."""
+    """Перечисляет допустимые intent, skills, точки и зоны текущего мира."""
+    intents = ", ".join(member.value for member in Intent)
     skills = ", ".join(sorted(skill_registry()))
     points = ", ".join(item.waypoint_id for item in world.waypoints)
     areas = ", ".join(item.area_id for item in world.areas)
-    return f"Allowed skills: {skills}. Waypoints: {points}. Areas: {areas}."
+    return (
+        f"Allowed intents: {intents}. Allowed skills: {skills}. "
+        f"Waypoints: {points}. Areas: {areas}."
+    )

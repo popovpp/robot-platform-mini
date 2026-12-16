@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import importlib
+import json
 import time
 from pathlib import Path
 from typing import Any
 
+from robot_platform.application.logging import log_json
 from robot_platform.domain.errors import DomainError
 from robot_platform.inference.backend import TextBackend
 from robot_platform.inference.config import LlmConfig
+from robot_platform.inference.grammar import PLAN_JSON_SCHEMA
 
 _SYSTEM = "Reply with only the requested text. Do not write a reasoning block."
 
@@ -44,19 +47,16 @@ class LlamaBackend:
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": prompt},
             ],
-            # response_format={
-            #     "type": "json_object",
-            #     "schema": PLAN_JSON_SCHEMA,
-            # },
+            response_format={
+                "type": "json_object",
+                "schema": PLAN_JSON_SCHEMA,
+            },
             max_tokens=max_tokens,
-            # temperature=0.0,
+            temperature=0.0,
             enable_thinking=False,
         )
 
         choice = result["choices"][0]
-        # message = choice.get("message", {})
-        # content = message.get("content")
-
         content: Any = result["choices"][0]["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise DomainError(
@@ -66,21 +66,23 @@ class LlamaBackend:
             )
 
         inference_time = time.perf_counter() - started
-
-        # Временная диагностика.
-        print("\n--- LLM diagnostics ---")
-        print(f"Prompt characters: {len(prompt)}")
-        print(f"Command: {prompt.rsplit('Command:', 1)[-1].strip().splitlines()[0]}")
-        print(f"Response: {content}")
-        print(f"Inference wall time: {inference_time:.2f}s")
-        print(f"Usage: {result.get('usage')}")
-        print(f"Finish reason: {choice.get('finish_reason')}")
+        command = prompt.rsplit("Command:", 1)[-1].strip()
+        try:
+            logged: object = json.loads(content)
+        except json.JSONDecodeError:
+            logged = content
+        log_json(
+            "inference",
+            "LLM diagnostics",
+            prompt_characters=len(prompt),
+            command=command.splitlines()[0] if command else "",
+            response=logged,
+            inference_s=round(inference_time, 2),
+            usage=result.get("usage"),
+            finish_reason=choice.get("finish_reason"),
+        )
 
         return content
-
-    def warmup(self) -> None:
-        """Один короткий вызов после загрузки."""
-        self.complete("ok", max_tokens=1)
 
     def close(self) -> None:
         """Отпускает контекст, если binding это умеет."""

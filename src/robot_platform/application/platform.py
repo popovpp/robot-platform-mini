@@ -49,6 +49,8 @@ _RESPONSE = {
     Intent.STOP: "Immediate stop.",
     Intent.INITIALIZE: "Warming up the model.",
 }
+UNLOCK_NOTICE = "Lock released."
+LIDAR_NOTICE = "Lidar failed."
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ class Application:
         self._on_visit: Callable[[str], None] | None = None
         self._drive: asyncio.Task[Task | None] | None = None
         self._announce: Callable[[str], None] | None = None
+        self._safety.set_lidar_listener(self._note_lidar_failure)
 
     async def submit_command(
         self,
@@ -277,6 +280,12 @@ class Application:
         """Снимает latch. Статус прежней задачи и список задач не меняет."""
         self._safety.reset()
 
+    def unlock(self) -> str:
+        """Снимает latch команды stop и пишет уведомление. Задачу не создаёт."""
+        self.reset()
+        log_json("application", UNLOCK_NOTICE, response=UNLOCK_NOTICE)
+        return UNLOCK_NOTICE
+
     def motion_conflict(self, payload: Any) -> str | None:
         """Возвращает TASK_CONFLICT, если ACTION просит уже занятое движение."""
         try:
@@ -306,6 +315,11 @@ class Application:
         """Передаёт фразу завершения голосу, если сессия её слушает."""
         if self._announce is not None:
             self._announce(text)
+
+    def _note_lidar_failure(self) -> None:
+        """Пишет фразу отказа LiDAR и передаёт её голосу."""
+        log_json("application", LIDAR_NOTICE, response=LIDAR_NOTICE)
+        self.announce(LIDAR_NOTICE)
 
     def bind_new_task(self, task: Task) -> None:
         """Кладёт задачу в журнал до первого tick, чтобы второй ACTION увидел занятость."""

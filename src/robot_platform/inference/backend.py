@@ -11,8 +11,5 @@ class TextBackend(Protocol):
     def complete(self, prompt: str, *, max_tokens: int) -> str:
         """Возвращает сырой текст ответа модели."""
 
-    def warmup(self) -> None:
-        """Делает короткий вызов, чтобы первый запрос не платил за инициализацию."""
-
     def close(self) -> None:
         """Отпускает runtime после штатного завершения процесса."""

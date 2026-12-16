@@ -16,6 +16,7 @@ from robot_platform.inference.config import (
     load_models_config,
 )
 from robot_platform.inference.files import check_model
+from robot_platform.inference.llama_backend import LlamaBackend
 from robot_platform.inference.manager import ModelManager
 from robot_platform.inference.scheduler import PRIORITY_ASR, PRIORITY_LLM, Scheduler
 
@@ -46,9 +47,6 @@ class HoldBackend:
         self.finished += 1
         return self.reply
 
-    def warmup(self) -> None:
-        """Прогрев в этих тестах ничего не генерирует."""
-
     def close(self) -> None:
         """Отмечает штатную выгрузку."""
         self.closed = True
@@ -71,9 +69,6 @@ class SlowBackend:
         self.finished += 1
         return "{}"
 
-    def warmup(self) -> None:
-        """Прогрев не нужен."""
-
     def close(self) -> None:
         """Выгружать нечего."""
 
@@ -94,7 +89,7 @@ def test_models_yaml_matches_the_text_profile() -> None:
     assert config.asr is not None
     assert config.asr.model_path == "models/asr/whisper-tiny"
     assert config.asr.cpu_threads == 2
-    assert config.asr.beam_size == 1
+    assert config.asr.beam_size == 3
     assert config.asr.language == "en"
     assert config.tts is not None
     assert config.tts.model_path == "models/tts/en/en_US-lessac-medium.onnx"
@@ -115,7 +110,7 @@ def test_missing_model_does_not_call_the_factory(tmp_path: Path) -> None:
 
 
 def test_model_is_loaded_once(tmp_path: Path) -> None:
-    """Фабрика и прогрев вызываются один раз на процесс."""
+    """Фабрика вызывается один раз на процесс."""
     path = tmp_path / "model.gguf"
     path.write_bytes(b"not a real model")
     calls = 0
@@ -146,6 +141,42 @@ def test_llama_backend_source_does_not_download() -> None:
     ).read_text(encoding="utf-8")
     for token in ("urllib", "requests", "huggingface", "http://", "https://"):
         assert token not in source
+
+
+def test_diagnostics_log_keeps_the_response_as_json(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Разобранный ответ пишется объектом. Не-JSON остаётся строкой."""
+    body = '{"intent": "ACTION", "actions": []}'
+
+    def handler(**_kwargs: object) -> dict[str, object]:
+        return {
+            "choices": [{"message": {"content": body}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 3},
+        }
+
+    backend = LlamaBackend.__new__(LlamaBackend)
+    backend._model = type("Model", (), {})()
+    backend._model.chat_handler = handler
+    with caplog.at_level("INFO", logger="robot_platform.inference"):
+        assert (
+            backend.complete("Rules\nCommand: inspect eastern wing", max_tokens=8)
+            == body
+        )
+    fields = getattr(caplog.records[-1], "fields", {})
+    assert fields["response"] == {"intent": "ACTION", "actions": []}
+    assert fields["command"] == "inspect eastern wing"
+
+    def plain(**_kwargs: object) -> dict[str, object]:
+        return {
+            "choices": [{"message": {"content": "не json"}, "finish_reason": "stop"}],
+            "usage": None,
+        }
+
+    backend._model.chat_handler = plain
+    with caplog.at_level("INFO", logger="robot_platform.inference"):
+        backend.complete("Command: x", max_tokens=1)
+    assert getattr(caplog.records[-1], "fields", {})["response"] == "не json"
 
 
 def test_prepare_models_reports_a_missing_file(

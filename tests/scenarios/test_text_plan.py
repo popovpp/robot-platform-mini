@@ -55,9 +55,6 @@ class ScriptedBackend:
         self.calls += 1
         return self._replies.pop(0)
 
-    def warmup(self) -> None:
-        """Прогрев не нужен: runtime подставной."""
-
     def close(self) -> None:
         """Подставной runtime нечего выгружать."""
 
@@ -171,8 +168,8 @@ def test_text_http_uses_the_model_only_without_a_plan() -> None:
 
 
 def test_two_bad_generations_do_not_create_a_task() -> None:
-    """Две неудачи дают 400, задачи и вызова движения нет."""
-    backend = ScriptedBackend([json.dumps(_WARM), "не json", "тоже не json"])
+    """Прогрев и один неудачный ответ дают 400. Задачи нет."""
+    backend = ScriptedBackend([json.dumps(_WARM), "не json"])
     stack = _wired(backend)
     app = create_app(stack)
     with TestClient(app) as client:
@@ -180,7 +177,7 @@ def test_two_bad_generations_do_not_create_a_task() -> None:
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "BAD_REQUEST"
         assert stack.application.tasks == []
-    assert backend.calls == 3
+    assert backend.calls == 2
 
 
 def test_text_profile_without_model_is_alive_but_not_ready() -> None:

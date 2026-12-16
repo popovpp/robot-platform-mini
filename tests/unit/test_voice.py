@@ -20,6 +20,7 @@ from robot_platform.application.fixed_plan import (
     terminal_notice,
 )
 from robot_platform.application.platform import _accepted, spoken_for
+from robot_platform.domain.errors import DomainError, PlanRejected
 from robot_platform.domain.robot import StopResult
 from robot_platform.domain.task import StepRecord, Task, TaskSource, TaskStatus
 from robot_platform.domain.world import Waypoint, World
@@ -68,9 +69,6 @@ class _Idle:
         """Не используется."""
         del prompt, max_tokens
         return ""
-
-    def warmup(self) -> None:
-        """Прогрев не нужен."""
 
     def close(self) -> None:
         """Выгружать нечего."""
@@ -317,11 +315,15 @@ def test_new_default_device_reopens_capture(
 
 
 def test_command_kind_ignores_case_and_punctuation() -> None:
-    """Стоп и повтор узнаются без учёта регистра и хвостовой пунктуации."""
+    """Стоп, повтор и отмена узнаются без учёта регистра и пунктуации."""
     assert command_kind("STop robot") == "stop"
     assert command_kind("stop robot.") == "stop"
     assert command_kind("Repead") == "plan"
     assert command_kind("repeat!") == "repeat"
+    assert command_kind("Cancel, current task.") == "cancel"
+    assert command_kind("CANCEL current task") == "cancel"
+    assert command_kind("cancel the task") == "plan"
+    assert command_kind("Unlock.") == "unlock"
     assert command_kind("go to the dock") == "plan"
 
 
@@ -378,6 +380,63 @@ def test_initial_prompt_lists_the_command_catalog() -> None:
         "lidar",
     ):
         assert phrase not in prompt
+
+
+def test_phrase_reaches_the_planner_without_commas() -> None:
+    """В модель уходит фраза без запятых и точек, в нижнем регистре."""
+
+    async def run() -> None:
+        planner = _Planner(_ACTION)
+        session, scheduler = _session(
+            planner,
+            lambda text: _clip(text, []),
+            lambda pcm: "Return, to base.",
+            [],
+        )
+        scheduler.start()
+        await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert planner.texts == ["return to base"]
+
+    asyncio.run(run())
+
+
+def test_rejected_plan_is_spoken_when_it_appears(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Неудачный JSON плана сразу произносится и пишется в журнал."""
+
+    class _Rejects(_Planner):
+        """Подменяет план отказом проверяющего."""
+
+        async def plan(self, text: str) -> dict[str, Any]:
+            """Запоминает фразу и отклоняет её."""
+            self.texts.append(text)
+            raise PlanRejected("План не прошёл проверку.")
+
+    async def run() -> None:
+        spoken: list[str] = []
+        planner = _Rejects(_ACTION)
+        session, scheduler = _session(
+            planner,
+            lambda text: _clip(text, spoken),
+            lambda pcm: "return to base",
+            [],
+        )
+        scheduler.start()
+        await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert planner.texts == ["return to base"]
+        assert spoken == ["Ivalid command json object"]
+        assert session.application.plans == []
+
+    with caplog.at_level(logging.INFO, logger="robot_platform.voice"):
+        asyncio.run(run())
+    assert any(
+        getattr(record, "fields", {}).get("phrase") == "return to base"
+        and getattr(record, "fields", {}).get("error") == "План не прошёл проверку."
+        for record in caplog.records
+    )
 
 
 def test_resample_changes_length() -> None:
@@ -447,6 +506,140 @@ def test_terminal_phrases() -> None:
     assert heard == ["Task completed."]
 
 
+def test_cancel_phrase_stops_the_trip_without_the_planner() -> None:
+    """«cancel current task» отменяет поездку, произносит уведомление и в модель не идёт."""
+
+    async def run() -> None:
+        spoken: list[str] = []
+        planner = _Planner(_ACTION)
+        session, scheduler = _session(
+            planner,
+            lambda text: _clip(text, spoken),
+            lambda pcm: "Cancel, current task.",
+            [],
+        )
+        now = datetime.now(UTC)
+        task = Task(
+            description="inspect",
+            created_at=now,
+            steps=[StepRecord(skill="inspect_area")],
+        )
+        task.mark(TaskStatus.RUNNING, now=now)
+
+        class _Noted(_Busy):
+            """Закрывает поездку и отдаёт ту же фразу, что пишет завершение задачи."""
+
+            async def cancel_current_task(self) -> Task:
+                """Ставит отмену и уведомление «Task cancelled.»."""
+                closed = await super().cancel_current_task()
+                closed.notice = "Task cancelled."
+                session._schedule_notice(closed.notice)
+                return closed
+
+        session.application = _Noted(task)
+        session._event_loop = asyncio.get_running_loop()
+        scheduler.start()
+        await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert planner.texts == []
+        assert task.status is TaskStatus.CANCELLED
+        assert spoken == ["Task cancelled."]
+        assert session.application.plans == []
+        assert session.application.stops == 0
+
+    asyncio.run(run())
+
+
+def test_cancel_without_a_task_skips_the_planner() -> None:
+    """Без живой задачи фраза отмены молчит и в модель не идёт."""
+
+    async def run() -> None:
+        spoken: list[str] = []
+        planner = _Planner(_ACTION)
+        session, scheduler = _session(
+            planner,
+            lambda text: _clip(text, spoken),
+            lambda pcm: "cancel current task",
+            [],
+        )
+        scheduler.start()
+        await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert planner.texts == []
+        assert spoken == []
+        assert session.application.plans == []
+
+    asyncio.run(run())
+
+
+def test_unlock_releases_the_latch_and_speaks_without_a_plan() -> None:
+    """«unlock» снимает блокировку, произносит уведомление и в модель не идёт."""
+
+    async def run() -> None:
+        spoken: list[str] = []
+        planner = _Planner(_ACTION)
+
+        class _Latch(_App):
+            """Считает снятие блокировки и отдаёт фразу уведомления."""
+
+            def __init__(self) -> None:
+                """Готовит счётчик."""
+                super().__init__()
+                self.unlocked = 0
+
+            def unlock(self) -> str:
+                """Возвращает ту же фразу, что пишет Application."""
+                self.unlocked += 1
+                return "Lock released."
+
+        session, scheduler = _session(
+            planner,
+            lambda text: _clip(text, spoken),
+            lambda pcm: "Unlock.",
+            [],
+        )
+        session.application = _Latch()
+        scheduler.start()
+        await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert planner.texts == []
+        assert session.application.unlocked == 1
+        assert spoken == ["Lock released."]
+        assert session.application.plans == []
+
+    asyncio.run(run())
+
+
+def test_unlock_stays_silent_when_the_latch_stays() -> None:
+    """Отказ снятия блокировки уведомление не создаёт и в модель не идёт."""
+
+    async def run() -> None:
+        spoken: list[str] = []
+        planner = _Planner(_ACTION)
+
+        class _Held(_App):
+            """Блокировка остаётся."""
+
+            def unlock(self) -> str:
+                """Повторяет отказ Safety."""
+                raise DomainError("скорость не нулевая")
+
+        session, scheduler = _session(
+            planner,
+            lambda text: _clip(text, spoken),
+            lambda pcm: "unlock",
+            [],
+        )
+        session.application = _Held()
+        scheduler.start()
+        await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert planner.texts == []
+        assert spoken == []
+
+    asyncio.run(run())
+
+
 def test_stop_bypasses_the_planner_and_speaks_after() -> None:
     """«stop robot» сразу останавливает и только потом говорит фразу."""
 
@@ -513,6 +706,47 @@ def test_repeat_stays_silent_until_the_clip_exists() -> None:
         await session._play_cached(session.epoch)
         await scheduler.shutdown(1)
         assert played == [b"cached"]
+
+    asyncio.run(run())
+
+
+def test_next_clip_opens_after_the_previous_one_closes() -> None:
+    """Второй клип открывает поток после закрытия первого, в том числе после обрыва."""
+
+    async def run() -> None:
+        order: list[str] = []
+        opened = threading.Event()
+
+        def play(
+            clip: Clip,
+            epoch: int,
+            current: Callable[[], int],
+            abort: threading.Event,
+        ) -> None:
+            """Держит первый клип, пока ход не сменится, и пишет порядок."""
+            name = clip.pcm.decode()
+            order.append(f"open {name}")
+            if name == "one":
+                opened.set()
+                while current() == epoch and not abort.is_set():
+                    abort.wait(0.01)
+            order.append(f"close {name}")
+
+        session, scheduler = _session(
+            _Planner(_ACTION),
+            lambda text: Clip(text.encode(), 16000),
+            lambda pcm: "",
+            [],
+        )
+        session._play_clip = play
+        scheduler.start()
+        first = asyncio.create_task(session._play(Clip(b"one", 16000), session.epoch))
+        await asyncio.to_thread(opened.wait, 2)
+        session._cut_playback()
+        await session._play(Clip(b"two", 16000), session.epoch)
+        await first
+        await scheduler.shutdown(1)
+        assert order == ["open one", "close one", "open two", "close two"]
 
     asyncio.run(run())
 

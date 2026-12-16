@@ -12,14 +12,15 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from robot_platform.agent.command import accept_command
+from robot_platform.agent.planner import _request_prompt
 from robot_platform.api.drive import (
     manual_step,
     release_waiting_tick,
@@ -60,10 +61,17 @@ from robot_platform.composition import ManualStack
 from robot_platform.domain.errors import DomainError
 from robot_platform.domain.geometry import Pose
 from robot_platform.domain.task import Task, TaskStatus
+from robot_platform.voice.lexicon import initial_prompt
 from robot_platform.voice.session import startup_line
 
 _MAP = Path(__file__).resolve().parent / "static" / "map.html"
 _ROBOT = "inspection_robot_01"
+_PLAIN: dict[int | str, dict[str, Any]] = {
+    200: {
+        "content": {"text/plain": {"schema": {"type": "string"}}},
+        "description": "Текст с переводами строк, как его видит модель.",
+    }
+}
 
 
 @dataclass
@@ -309,6 +317,32 @@ def _router() -> APIRouter:
             clarification_question=accepted.clarification_question,
             response=accepted.response,
         )
+
+    @router.get(
+        "/api/v1/agent/prompt",
+        response_class=PlainTextResponse,
+        responses=_PLAIN,
+        tags=["agent"],
+    )
+    def agent_prompt(
+        request: Request,
+        text: str = Query(
+            default="", description="Текст команды. Пустая строка допустима."
+        ),
+    ) -> PlainTextResponse:
+        """Возвращает полный промпт планировщика для этой команды."""
+        world = _runtime(request).stack.world
+        return PlainTextResponse(_request_prompt(text, world))
+
+    @router.get(
+        "/api/v1/agent/recognition-vocabulary",
+        response_class=PlainTextResponse,
+        responses=_PLAIN,
+        tags=["agent"],
+    )
+    def recognition_vocabulary(request: Request) -> PlainTextResponse:
+        """Возвращает подсказку Whisper: словарь и примеры команд."""
+        return PlainTextResponse(initial_prompt(_runtime(request).stack.world))
 
     @router.get("/api/v1/tasks/{task_id}", response_model=TaskBody, tags=["tasks"])
     def read_task(task_id: UUID, request: Request) -> TaskBody:

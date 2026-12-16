@@ -62,6 +62,7 @@ def test_registry_lists_the_slice_skills() -> None:
         "cancel_current_task",
         "warm_up",
         "repeat",
+        "unlock",
     }
 
 

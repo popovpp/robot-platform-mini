@@ -40,5 +40,6 @@ def skill_registry() -> dict[str, SkillSpec]:
         ),
         SkillSpec("warm_up", frozenset(), aliases=("Warm up",)),
         SkillSpec("repeat", frozenset(), aliases=("Repeat",)),
+        SkillSpec("unlock", frozenset(), aliases=("Unlock",)),
     )
     return {spec.name: spec for spec in specs}

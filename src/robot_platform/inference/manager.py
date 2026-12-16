@@ -26,9 +26,10 @@ class ModelManager:
         model_file: Path,
         factory: Callable[[LlmConfig, Path], TextBackend],
     ) -> ModelManager:
-        """Проверяет файл, один раз создаёт runtime и прогревает его.
+        """Проверяет файл и один раз создаёт runtime.
 
         Отсутствующий файл фабрику не вызывает и сеть не открывает.
+        Первый прогон модели делает команда прогрева при запуске сервера.
         """
         if not model_file.is_file():
             log_json("inference", "файл модели не найден", path=str(model_file))
@@ -36,7 +37,6 @@ class ModelManager:
         backend: TextBackend | None = None
         try:
             backend = factory(llm, model_file)
-            backend.warmup()
         except Exception as exc:  # noqa: BLE001
             log_json("inference", "модель не загрузилась", error=type(exc).__name__)
             if backend is not None:

@@ -161,6 +161,25 @@ def test_reset_refuses_failed_lidar_and_creates_no_task() -> None:
     asyncio.run(run())
 
 
+def test_lidar_failure_is_logged_and_announced_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Первая фиксация отказа пишет фразу и отдаёт её голосу. Повтор молчит."""
+    stack = build_manual_stack(ROOT, mode="manual")
+    spoken: list[str] = []
+    stack.application._announce = spoken.append
+    with caplog.at_level("INFO", logger="robot_platform.application"):
+        stack.safety.engage("lidar")
+        stack.safety.engage("lidar")
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count("Lidar failed.") == 1
+    notice = next(
+        record for record in caplog.records if record.getMessage() == "Lidar failed."
+    )
+    assert getattr(notice, "fields", {})["response"] == "Lidar failed."
+    assert spoken == ["Lidar failed."]
+
+
 def test_second_action_does_not_replace_the_running_task() -> None:
     """Второй ACTION при занятом движении получает TASK_CONFLICT и не создаёт задачу."""
     stack = build_manual_stack(ROOT, mode="manual")

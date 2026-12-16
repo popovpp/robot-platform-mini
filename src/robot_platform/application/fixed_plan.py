@@ -178,7 +178,10 @@ async def run_fixed_plan(
                 action, world, navigation, robot, visits, hooks, host, task
             )
         except _PlanCancelled:
-            return _log_terminal(_finish_cancelled(task, index, visits), host)
+            finished = _finish_cancelled(task, index, visits)
+            # Сама задача отмены уже не повторяет «Task cancelled».
+            notify = None if action.skill == "cancel_current_task" else host
+            return _log_terminal(finished, notify)
         except DomainError as error:
             return _log_terminal(_finish_failed(task, index, visits, str(error)), host)
         task.steps[index].status = StepStatus.COMPLETED
