@@ -647,7 +647,7 @@ example.env               образец ключа
 Локальную фразу вроде `stop robot` этим путём не добавляют. Её сравнивает `voice/route.py` по всей нормализованной строке, а текст — `agent/command.py`. В схему и в исполнитель плана такая фраза не входит.
 
 
-
+```
 flowchart TB
   mic[Микрофон]
   client[Клиент HTTP]
@@ -682,9 +682,9 @@ flowchart TB
   safety --> port
   nav --> safety
   task -->|фразы| ear
+```
 
-
-
+```
 flowchart TB
   subgraph edge [Вход и выход]
     mic[Микрофон]
@@ -745,3 +745,4 @@ flowchart TB
   clock --> sim
   task -->|принятие и итог| tts
   tts --> ear
+```
