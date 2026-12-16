@@ -445,15 +445,19 @@ def test_resample_changes_length() -> None:
     assert len(resample(pcm, 16000, 32000)) == 32
 
 
-def test_probe_failure_reports_text_mode(capsys: pytest.CaptureFixture[str]) -> None:
-    """Сломанное устройство не включает голос и пишет заметную строку."""
+def test_probe_failure_reports_text_mode(caplog: pytest.LogCaptureFixture) -> None:
+    """Сломанное устройство не включает голос и пишет строку в журнал."""
 
     def broken() -> str:
         """Изображает отказ открытия потока."""
         raise OSError("нет устройства")
 
-    assert probe_device(broken) is False
-    assert "работает в режиме text" in capsys.readouterr().err
+    with caplog.at_level(logging.ERROR, logger="robot_platform.voice"):
+        assert probe_device(broken) is False
+    assert any(
+        "работает в режиме text" in record.message and "OSError" in record.message
+        for record in caplog.records
+    )
 
 
 def test_startup_line_follows_initialize() -> None:
@@ -1093,7 +1097,7 @@ def test_cancellation_is_spoken_before_the_new_plan() -> None:
         await scheduler.shutdown(1)
         assert at_plan == ["Task cancelled."]
         assert spoken == ["Task cancelled.", "Task accepted."]
-        assert session._notice is None
+        assert not session._notices
 
     asyncio.run(run())
 
@@ -1135,6 +1139,55 @@ def test_late_cancel_notice_is_not_spoken_twice() -> None:
         assert spoken == ["Task cancelled.", "Task accepted.", "Task cancelled."]
 
     asyncio.run(run())
+
+
+def test_queued_notices_are_spoken_in_order() -> None:
+    """Две фразы, пришедшие пачкой, звучат обе и в том же порядке."""
+
+    async def run() -> None:
+        spoken: list[str] = []
+        session, scheduler = _session(
+            _Planner(_ACTION),
+            lambda text: _clip(text, spoken),
+            lambda pcm: "",
+            [],
+        )
+        scheduler.start()
+        session._command = session.epoch
+        await session._enqueue("Lidar failed.")
+        await session._enqueue("Task failed. LIDAR_FAILED")
+        assert spoken == []
+        session._command = None
+        await session._flush()
+        await scheduler.shutdown(1)
+        assert spoken == ["Lidar failed.", "Task failed. LIDAR_FAILED"]
+        assert not session._notices
+
+    asyncio.run(run())
+
+
+def test_planner_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """Срыв плана пишется в журнал и не открывает задачу."""
+
+    async def run() -> None:
+        session, scheduler = _session(
+            _Reject(),
+            lambda text: _clip(text, []),
+            lambda pcm: "return to base",
+            [],
+        )
+        scheduler.start()
+        with caplog.at_level("INFO", logger="robot_platform.voice"):
+            await session._on_segment(b"pcm", 1)
+        await scheduler.shutdown(1)
+        assert session.application.plans == []
+
+    asyncio.run(run())
+    assert any(
+        record.getMessage() == "ход прерван"
+        and getattr(record, "fields", {}).get("error") == "RuntimeError"
+        for record in caplog.records
+    )
 
 
 def test_notice_waits_for_the_open_command() -> None:

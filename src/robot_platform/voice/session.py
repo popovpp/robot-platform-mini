@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
@@ -13,7 +14,7 @@ from robot_platform.application.fixed_plan import Intent
 from robot_platform.application.logging import log_json
 from robot_platform.application.platform import _RESPONSE, spoken_for
 from robot_platform.domain.errors import DomainError, PlanRejected
-from robot_platform.domain.task import TaskSource, TaskStatus
+from robot_platform.domain.task import TERMINAL, TaskSource, TaskStatus
 from robot_platform.inference.scheduler import (
     PRIORITY_ASR,
     PRIORITY_LLM,
@@ -37,7 +38,6 @@ from robot_platform.voice.segmenter import Segmenter
 _JOB_S = 120.0
 _INVALID_COMMAND = "Invald command"
 _INVALID_JSON = "Ivalid command json object"
-_TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
 
 class VoiceSession:
@@ -86,7 +86,7 @@ class VoiceSession:
         self._cache_epoch = -1
         self._command: int | None = None
         self._producer: object | None = None
-        self._notice: str | None = None
+        self._notices: deque[str] = deque()
         self._voiced_notice: str | None = None
         self._playing = False
         self._mouth = asyncio.Lock()
@@ -166,7 +166,7 @@ class VoiceSession:
         if text == self._voiced_notice:
             self._voiced_notice = None
             return
-        self._notice = text
+        self._notices.append(text)
         await self._flush()
 
     def _cut_playback(self) -> None:
@@ -238,7 +238,10 @@ class VoiceSession:
                 priority=PRIORITY_ASR,
                 deadline=self._deadline(),
             )
-        except Exception:  # noqa: BLE001
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log_json("voice", "ход прерван", error=type(exc).__name__)
             return
         self.asr_s = time.perf_counter() - started
         if segment < self._segment or not isinstance(text, str):
@@ -270,7 +273,7 @@ class VoiceSession:
         self._command = course
         try:
             task = getattr(self.application, "task", None)
-            running = task is not None and task.status not in _TERMINAL
+            running = task is not None and task.status not in TERMINAL
             await self._cancel_motion()
             if running:
                 await self._speak_cancellation(course, task)
@@ -295,7 +298,16 @@ class VoiceSession:
             log_json("voice", "неверный json плана", phrase=phrase, error=str(exc))
             await self._speak(_INVALID_JSON, self.epoch, store=True)
             return
-        except Exception:  # noqa: BLE001
+        except DomainError as exc:
+            if str(exc) == "MOTION_LATCHED":
+                log_json("voice", "блокировка не даёт начать движение", phrase=phrase)
+                return
+            log_json("voice", "ход прерван", error=type(exc).__name__)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log_json("voice", "ход прерван", error=type(exc).__name__)
             return
         finally:
             if self._command == course:
@@ -311,7 +323,7 @@ class VoiceSession:
         course = self._course
         self._scheduler.drop_pending(priority=PRIORITY_LLM)
         task = getattr(self.application, "task", None)
-        running = task is not None and task.status not in _TERMINAL
+        running = task is not None and task.status not in TERMINAL
         if not running:
             return
         self._cut_playback()
@@ -362,12 +374,10 @@ class VoiceSession:
         await asyncio.sleep(0)
         if task.status is not TaskStatus.CANCELLED:
             return
-        pending = self._notice
-        notice = pending if pending else task.notice
+        notice = task.notice
         if not isinstance(notice, str) or not notice:
             return
-        self._notice = None
-        if pending is None:
+        if not self._drop_queued(notice):
             self._voiced_notice = notice
         await self._speak(notice, self.epoch, store=True)
 
@@ -384,7 +394,7 @@ class VoiceSession:
         """Ждёт терминальный статус, чтобы новая команда получила право движения."""
         while True:
             task = getattr(self.application, "task", None)
-            if task is None or task.status in _TERMINAL:
+            if task is None or task.status in TERMINAL:
                 return
             if self._release_tick is not None:
                 await self._release_tick()
@@ -446,15 +456,22 @@ class VoiceSession:
         """Произносит уведомление задачи после текущей реплики."""
         if (
             not self.enabled
-            or self._notice is None
+            or not self._notices
             or self._playing
             or self._command is not None
             or self._producer is not None
         ):
             return
-        text = self._notice
-        self._notice = None
+        text = self._notices.popleft()
         await self._speak(text, self.epoch, store=True)
+
+    def _drop_queued(self, text: str) -> bool:
+        """Убирает одну такую фразу из очереди. False — её там не было."""
+        try:
+            self._notices.remove(text)
+        except ValueError:
+            return False
+        return True
 
     def _deadline(self) -> float:
         """Общий запас на один вызов ASR или TTS."""

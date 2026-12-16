@@ -13,6 +13,7 @@
 <body>
   <div id="caption">
     <span id="status">motion_state=… latch=… lidar_status=…</span>
+    <label>API key <input id="api-key" type="password" autocomplete="off"></label>
     <label><input id="lidar-failed" type="checkbox"> Lidar failed</label>
   </div>
   <canvas id="view" width="720" height="512"></canvas>
@@ -22,14 +23,25 @@
     const status = document.getElementById("status");
     const lidarBox = document.getElementById("lidar-failed");
     const faultUrl = "/api/v1/simulation/faults";
+    const keyName = "robotPlatformApiKey";
+    const keyBox = document.getElementById("api-key");
     let faultRequest = false;
+
+    keyBox.value = sessionStorage.getItem(keyName) || "";
+    keyBox.addEventListener("input", () => {
+      sessionStorage.setItem(keyName, keyBox.value);
+    });
+
+    function withKey(headers) {
+      return Object.assign({ "X-API-Key": keyBox.value }, headers || {});
+    }
 
     lidarBox.addEventListener("change", () => {
       const enabled = lidarBox.checked;
       faultRequest = true;
       fetch(faultUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: withKey({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           sensor_id: "lidar",
           fault_type: "sensor_failure",
@@ -112,8 +124,8 @@
     }
 
     async function refresh() {
-      const worldResponse = await fetch(worldUrl);
-      const stateResponse = await fetch(stateUrl);
+      const worldResponse = await fetch(worldUrl, { headers: withKey() });
+      const stateResponse = await fetch(stateUrl, { headers: withKey() });
       if (!worldResponse.ok || !stateResponse.ok) {
         return;
       }

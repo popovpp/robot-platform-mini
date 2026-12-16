@@ -29,6 +29,7 @@ from robot_platform.domain.geometry import Pose
 from robot_platform.domain.navigation import NavigationStatus
 from robot_platform.domain.robot import StopResult
 from robot_platform.domain.task import (
+    TERMINAL,
     StepRecord,
     StepStatus,
     Task,
@@ -41,7 +42,7 @@ from robot_platform.domain.world import World
 from robot_platform.navigation.service import NavigationService
 from robot_platform.safety.guard import SafetyGuard
 
-_TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+_TASK_JOURNAL = 32
 
 _RESPONSE = {
     Intent.ACTION: "Task accepted.",
@@ -150,6 +151,7 @@ class Application:
         """Принимает план и для ACTION возвращает задачу до приезда.
 
         Неверный план поднимает ValidationError или DomainError, а не молчит.
+        Стоящий latch отклоняет ACTION до записи задачи.
         before_motion вызывается после проверки и до выдачи права движения.
         """
         if self.motion_conflict(payload) == "TASK_CONFLICT":
@@ -160,6 +162,8 @@ class Application:
             await self.emergency_stop()
         if plan.intent is not Intent.ACTION:
             return _accepted(plan)
+        if self._safety.latched:
+            raise DomainError("MOTION_LATCHED")
         if on_visit is not None:
             self._on_visit = on_visit
         if before_motion is not None:
@@ -208,11 +212,19 @@ class Application:
         pose: Pose | None,
         request_id: UUID | None = None,
     ) -> tuple[Task, UUID]:
-        """Открывает одну навигационную задачу и сразу отдаёт оба идентификатора."""
+        """Открывает одну навигационную задачу и сразу отдаёт оба идентификатора.
+
+        Задача занимает робота до построения маршрута. Второй запрос в этом
+        окне получает TASK_CONFLICT. Срыв построения завершает ту же задачу.
+        Неизвестная точка отклоняется до записи задачи.
+        """
+        if waypoint_id is not None:
+            try:
+                self._world.waypoint(waypoint_id)
+            except DomainError as exc:
+                raise DomainError(f"unknown waypoint {waypoint_id}") from exc
         if self._busy():
             raise DomainError("TASK_CONFLICT")
-        goal = self._navigation.make_goal(waypoint_id=waypoint_id, pose=pose)
-        command_id = await self._navigation.start_navigation(goal, self)
         now = datetime.now(UTC)
         skill = (
             "navigate_to_waypoint" if waypoint_id is not None else "navigate_to_pose"
@@ -227,13 +239,23 @@ class Application:
             task.request_id = request_id
         self.bind_new_task(task)
         task.mark(TaskStatus.RUNNING, now=now)
+        self.cancel_requested = False
+        goal = self._navigation.make_goal(waypoint_id=waypoint_id, pose=pose)
+        try:
+            command_id = await self._navigation.start_navigation(goal, self)
+        except asyncio.CancelledError:
+            _log_terminal(_finish_failed(task, 0, [], "CANCELLED"), self)
+            raise
+        except Exception as exc:
+            _log_terminal(_finish_failed(task, 0, [], str(exc)), self)
+            raise
         drive = asyncio.create_task(self._drive_direct(task, command_id, waypoint_id))
         self._remember_drive(drive)
         await asyncio.sleep(0)
         return task, command_id
 
     def get_task(self, task_id: UUID) -> Task | None:
-        """Ищет задачу в журнале процесса. После выхода процесса журнала нет."""
+        """Ищет задачу в хвосте журнала. После выхода процесса журнала нет."""
         for task in self.tasks:
             if task.task_id == task_id:
                 return task
@@ -248,7 +270,7 @@ class Application:
     async def cancel_current_task(self) -> Task | None:
         """Просит отмену активной задачи. Повтор терминальной ничего не меняет."""
         task = self.task
-        if task is None or task.status in _TERMINAL:
+        if task is None or task.status in TERMINAL:
             return task
         self.request_cancel()
         return task
@@ -322,10 +344,35 @@ class Application:
         self.announce(LIDAR_NOTICE)
 
     def bind_new_task(self, task: Task) -> None:
-        """Кладёт задачу в журнал до первого tick, чтобы второй ACTION увидел занятость."""
+        """Кладёт задачу в журнал до первого tick, чтобы второй ACTION увидел занятость.
+
+        Незавершённые задачи остаются. Терминальных хранится не больше журнала,
+        текущая задача из этого хвоста не выпадает.
+        """
         self.task = task
         self.tasks.append(task)
+        self._trim_tasks()
         self._adapter.set_task(task.task_id)
+
+    def _trim_tasks(self) -> None:
+        """Оставляет незавершённые задачи и хвост терминальных длины журнала."""
+        overflow = sum(item.status in TERMINAL for item in self.tasks) - _TASK_JOURNAL
+        if overflow <= 0:
+            return
+        drop: list[int] = []
+        for index, item in enumerate(self.tasks):
+            if overflow <= 0:
+                break
+            if item.status not in TERMINAL or item is self.task:
+                continue
+            drop.append(index)
+            overflow -= 1
+        if not drop:
+            return
+        skip = set(drop)
+        self.tasks = [
+            item for index, item in enumerate(self.tasks) if index not in skip
+        ]
 
     def _remember_drive(self, drive: asyncio.Task[Task | None]) -> None:
         """Запоминает фоновое исполнение и пишет необработанное исключение."""
@@ -370,4 +417,4 @@ class Application:
         task = self.task
         if task is None:
             return False
-        return task.status not in _TERMINAL
+        return task.status not in TERMINAL

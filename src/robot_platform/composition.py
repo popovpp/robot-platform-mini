@@ -70,7 +70,9 @@ def build_manual_stack(
         world_path = repo_root / config.configs.world
     simulator_config = load_simulator_config(simulator_path)
     if mode is not None:
-        simulator_config = simulator_config.model_copy(update={"mode": mode})
+        simulator_config = simulator_config.model_validate(
+            {**simulator_config.model_dump(), "mode": mode}
+        )
     navigation_config = load_navigation_config(navigation_path)
     safety_config = load_safety_config(safety_path)
     world = load_world(world_path, robot_radius_m=simulator_config.robot_radius_m)

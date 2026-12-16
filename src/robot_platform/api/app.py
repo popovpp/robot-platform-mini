@@ -12,15 +12,17 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, FastAPI, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.security import APIKeyHeader
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from robot_platform.agent.command import accept_command
 from robot_platform.agent.planner import _request_prompt
+from robot_platform.api.auth import HEADER_NAME, key_matches
 from robot_platform.api.drive import (
     manual_step,
     release_waiting_tick,
@@ -60,12 +62,18 @@ from robot_platform.application.logging import log_json
 from robot_platform.composition import ManualStack
 from robot_platform.domain.errors import DomainError
 from robot_platform.domain.geometry import Pose
-from robot_platform.domain.task import Task, TaskStatus
+from robot_platform.domain.task import TERMINAL, Task
 from robot_platform.voice.lexicon import initial_prompt
 from robot_platform.voice.session import startup_line
 
 _MAP = Path(__file__).resolve().parent / "static" / "map.html"
 _ROBOT = "inspection_robot_01"
+_API_KEY_HEADER = APIKeyHeader(
+    name=HEADER_NAME,
+    scheme_name="ApiKey",
+    description="Ключ ROBOT_PLATFORM_API_KEY из локального файла .env.",
+    auto_error=False,
+)
 _PLAIN: dict[int | str, dict[str, Any]] = {
     200: {
         "content": {"text/plain": {"schema": {"type": "string"}}},
@@ -79,6 +87,7 @@ class ApiRuntime:
     """Состояние HTTP-процесса: стек, готовность и лаг цикла."""
 
     stack: ManualStack
+    api_key: str
     shutdown_budget_s: float
     map_path: Path
     ready: bool = False
@@ -108,13 +117,17 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 def create_app(
     stack: ManualStack,
     *,
+    api_key: str,
     shutdown_budget_s: float = 10,
     map_path: Path | None = None,
 ) -> FastAPI:
     """Собирает API вокруг уже созданного стека и вооружает внешние часы."""
+    if not api_key:
+        raise ValueError("API key is empty")
     stack.gate.arm()
     runtime = ApiRuntime(
         stack=stack,
+        api_key=api_key,
         shutdown_budget_s=shutdown_budget_s,
         map_path=_MAP if map_path is None else map_path,
     )
@@ -160,7 +173,9 @@ def create_app(
         title="Robot Platform",
         version="0.1.0",
         description=(
-            "Профиль core: симулятор, Safety, задачи и read-only карта. "
+            "Профиль core: симулятор, Safety и задачи. "
+            "Страница карты показывает площадку, чекбокс отказа LiDAR шлёт "
+            "POST /api/v1/simulation/faults. "
             "Спецификация собрана из моделей этого процесса."
         ),
         lifespan=lifespan,
@@ -168,13 +183,22 @@ def create_app(
     app.state.runtime = runtime
     app.add_middleware(RequestIdMiddleware)
     app.include_router(_router())
+    app.include_router(_pages())
     _install_handlers(app)
     return app
 
 
+def _require_api_key(
+    request: Request, presented: str | None = Security(_API_KEY_HEADER)
+) -> None:
+    """Отклоняет запрос, если заголовок X-API-Key не совпал с ключом процесса."""
+    if not key_matches(presented, _runtime(request).api_key):
+        raise ApiError(401, "UNAUTHORIZED", "Нужен ключ API.")
+
+
 def _router() -> APIRouter:
-    """Собирает маршруты §13 и страницу карты."""
-    router = APIRouter(responses=API_ERRORS)
+    """Собирает маршруты §13. Каждый требует ключ из заголовка X-API-Key."""
+    router = APIRouter(dependencies=[Depends(_require_api_key)], responses=API_ERRORS)
 
     @router.get("/api/v1/health", response_model=HealthBody, tags=["health"])
     def health() -> HealthBody:
@@ -481,11 +505,7 @@ def _router() -> APIRouter:
         voice = stack.voice if stack.voice is not None and stack.voice.enabled else None
         current = stack.application.task
         active = None
-        if current is not None and current.status not in {
-            TaskStatus.COMPLETED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        }:
+        if current is not None and current.status not in TERMINAL:
             active = current.task_id
         rss_bytes, cpu_time_s = _process_usage()
         return MetricsBody(
@@ -506,9 +526,16 @@ def _router() -> APIRouter:
             cpu_time_s=cpu_time_s,
         )
 
+    return router
+
+
+def _pages() -> APIRouter:
+    """Страница карты. Браузер открывает её без заголовка, ключ вводит на странице."""
+    router = APIRouter()
+
     @router.get("/map", include_in_schema=False)
     def map_page(request: Request) -> FileResponse:
-        """Отдаёт read-only карту. Это не панель управления."""
+        """Отдаёт страницу карты. Чекбокс отказа LiDAR шлёт POST /api/v1/simulation/faults."""
         path = _runtime(request).map_path
         if not path.is_file():
             raise ApiError(404, "NOT_FOUND", "Страница карты не найдена.")

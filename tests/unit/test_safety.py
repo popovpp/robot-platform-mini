@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -12,10 +13,11 @@ import pytest
 from robot_platform.composition import build_manual_stack
 from robot_platform.domain.errors import DomainError
 from robot_platform.domain.geometry import Pose, VelocityCommand
-from robot_platform.domain.navigation import NavigationStatus
+from robot_platform.domain.navigation import NavigationGoal, NavigationStatus
 from robot_platform.domain.robot import MotionState, RobotState, StopResult
 from robot_platform.domain.sensors import LiDARReading, TelemetryStatus
 from robot_platform.domain.task import StepRecord, Task, TaskStatus
+from robot_platform.navigation.hooks import RunObserver
 from robot_platform.navigation.service import NavigationService
 from robot_platform.safety.config import load_safety_config
 from robot_platform.safety.guard import SafetyError
@@ -178,6 +180,68 @@ def test_lidar_failure_is_logged_and_announced_once(
     )
     assert getattr(notice, "fields", {})["response"] == "Lidar failed."
     assert spoken == ["Lidar failed."]
+
+
+def test_navigation_reserves_the_robot_before_the_route() -> None:
+    """Пока маршрут строится, второй запрос не открывает вторую поездку."""
+
+    async def run() -> None:
+        stack = build_manual_stack(ROOT, mode="manual")
+        await stack.adapter.connect()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        original = stack.navigation.start_navigation
+
+        async def slow(goal: NavigationGoal, hooks: RunObserver | None = None) -> UUID:
+            """Держит построение маршрута, пока тест не отпустит первый запрос."""
+            started.set()
+            await release.wait()
+            return await original(goal, hooks)
+
+        stack.navigation.start_navigation = slow  # type: ignore[method-assign]
+        first = asyncio.create_task(
+            stack.application.open_navigation(waypoint_id="base", pose=None)
+        )
+        await started.wait()
+        with pytest.raises(DomainError, match="TASK_CONFLICT"):
+            await stack.application.open_navigation(waypoint_id="near_base", pose=None)
+        assert len(stack.application.tasks) == 1
+        release.set()
+        task, _command_id = await first
+        assert stack.application.tasks == [task]
+        drive = stack.application.drive
+        assert drive is not None
+        if not drive.done():
+            drive.cancel()
+            with suppress(asyncio.CancelledError):
+                await drive
+
+    asyncio.run(run())
+
+
+def test_failed_route_does_not_leave_the_robot_busy() -> None:
+    """Срыв построения завершает уже занятую задачу."""
+
+    async def run() -> None:
+        stack = build_manual_stack(ROOT, mode="manual")
+        await stack.adapter.connect()
+
+        async def broken(
+            goal: NavigationGoal, hooks: RunObserver | None = None
+        ) -> UUID:
+            """Маршрут не построен."""
+            del goal, hooks
+            raise DomainError("нет пути")
+
+        stack.navigation.start_navigation = broken  # type: ignore[method-assign]
+        with pytest.raises(DomainError, match="нет пути"):
+            await stack.application.open_navigation(waypoint_id="base", pose=None)
+        task = stack.application.task
+        assert task is not None
+        assert task.status is TaskStatus.FAILED
+        assert stack.application._busy() is False
+
+    asyncio.run(run())
 
 
 def test_second_action_does_not_replace_the_running_task() -> None:

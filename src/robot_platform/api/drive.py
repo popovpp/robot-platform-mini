@@ -25,19 +25,29 @@ async def flush_drive(
         await asyncio.sleep(0)
 
 
+async def _advance_claimed(stack: ManualStack) -> None:
+    """Делает один tick ожидаемого хода. Второй претендент этот tick не повторяет."""
+    gate = stack.gate
+    turn = gate.claim()
+    if turn is None:
+        await gate.wait_until_free()
+        return
+    try:
+        stack.adapter.step()
+        await stack.adapter.pace()
+    finally:
+        gate.release()
+    await flush_drive(stack.application, gate, turn)
+
+
 async def manual_step(stack: ManualStack) -> None:
     """Продвигает manual на один tick. В других режимах это ошибка."""
     if stack.simulator.config.mode != "manual":
         raise ApiError(409, "MODE_CONFLICT", "step доступен только в режиме manual")
     if stack.simulator.paused:
         return
-    gate = stack.gate
-    if gate.waiting:
-        turn = gate.turn
-        stack.adapter.step()
-        await stack.adapter.pace()
-        gate.release()
-        await flush_drive(stack.application, gate, turn)
+    if stack.gate.waiting:
+        await _advance_claimed(stack)
         return
     stack.adapter.step()
     await stack.adapter.pace()
@@ -59,15 +69,10 @@ def start_pacing(stack: ManualStack) -> None:
 
 async def release_waiting_tick(stack: ManualStack) -> None:
     """Делает tick, которого уже ждёт навигация, чтобы она увидела остановку."""
-    gate = stack.gate
-    if not gate.waiting or stack.simulator.paused:
+    if not stack.gate.waiting or stack.simulator.paused:
         await asyncio.sleep(0)
         return
-    turn = gate.turn
-    stack.adapter.step()
-    await stack.adapter.pace()
-    gate.release()
-    await flush_drive(stack.application, gate, turn)
+    await _advance_claimed(stack)
 
 
 async def run_pacing(stack: ManualStack, stop: asyncio.Event) -> None:
@@ -82,11 +87,7 @@ async def run_pacing(stack: ManualStack, stop: asyncio.Event) -> None:
         if stack.simulator.paused:
             await asyncio.sleep(0.01)
             continue
-        turn = stack.gate.turn
-        stack.adapter.step()
-        await stack.adapter.pace()
-        stack.gate.release()
-        await flush_drive(stack.application, stack.gate, turn)
+        await _advance_claimed(stack)
 
 
 def simulation_view(stack: ManualStack) -> SimulationStateBody:

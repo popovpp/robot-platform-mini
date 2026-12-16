@@ -7,6 +7,7 @@ import asyncio
 import sys
 from pathlib import Path
 
+from robot_platform.api.auth import read_api_key
 from robot_platform.api.server import serve
 from robot_platform.application.runner import run_core_profile
 from robot_platform.bootstrap import build_runtime, load_config
@@ -50,7 +51,7 @@ def main(argv: list[str] | None = None, *, mode: str | None = None) -> int:
                 fail_lidar_after=args.fail_lidar_after,
             )
         )
-    serve(stack, runtime.config)
+    serve(stack, runtime.config, api_key=read_api_key(repo_root / ".env"))
     return 0
 
 

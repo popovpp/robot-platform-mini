@@ -13,6 +13,9 @@ from fastapi.testclient import TestClient
 from robot_platform.agent.command import accept_command
 from robot_platform.agent.planner import TextPlanner
 from robot_platform.api.app import create_app
+
+_API_KEY = "test-key"
+_KEY_HEADER = {"X-API-Key": _API_KEY}
 from robot_platform.api.report import build_report
 from robot_platform.application.fixed_plan import Intent
 from robot_platform.application.platform import _RESPONSE
@@ -136,8 +139,8 @@ def test_text_http_uses_the_model_only_without_a_plan() -> None:
     """Готовый plan модель не вызывает. Текст без plan вызывает её после прогрева."""
     backend = ScriptedBackend([json.dumps(_WARM), json.dumps(_WING)])
     stack = _wired(backend)
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         supplied = client.post(
             "/api/v1/agent/command",
             json={"text": "готовый план", "plan": _WING},
@@ -171,8 +174,8 @@ def test_two_bad_generations_do_not_create_a_task() -> None:
     """Прогрев и один неудачный ответ дают 400. Задачи нет."""
     backend = ScriptedBackend([json.dumps(_WARM), "не json"])
     stack = _wired(backend)
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         response = client.post("/api/v1/agent/command", json={"text": "непонятно"})
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "BAD_REQUEST"
@@ -183,8 +186,8 @@ def test_two_bad_generations_do_not_create_a_task() -> None:
 def test_text_profile_without_model_is_alive_but_not_ready() -> None:
     """Нет модели: liveness 200, готовность 503, процесс в тесте не зависает на Uvicorn."""
     stack = replace(build_manual_stack(ROOT, mode="manual"), model_ready=False)
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         assert client.get("/api/v1/health").status_code == 200
         ready = client.get("/api/v1/health/ready")
         assert ready.status_code == 503

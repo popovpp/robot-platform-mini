@@ -117,6 +117,12 @@ def validate_fixed_plan(plan: FixedPlan, world: World) -> None:
                 world.area(area_id)
             except DomainError as exc:
                 raise DomainError(f"unknown area {area_id}") from exc
+        if action.skill == "navigate_to_waypoint":
+            waypoint_id = action.parameters["waypoint_id"]
+            try:
+                world.waypoint(waypoint_id)
+            except DomainError as exc:
+                raise DomainError(f"unknown waypoint {waypoint_id}") from exc
 
 
 class _PlanCancelled(Exception):

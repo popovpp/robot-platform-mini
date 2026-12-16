@@ -22,6 +22,16 @@ class NavigationStatus(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+# Статусы, после которых проезд больше не продолжается.
+TERMINAL = frozenset(
+    {
+        NavigationStatus.COMPLETED,
+        NavigationStatus.FAILED,
+        NavigationStatus.CANCELLED,
+    }
+)
+
+
 class NavigationGoal(BaseModel):
     """Ровно одна цель: ключ точки или поза. Курс в точке не требуется."""
 

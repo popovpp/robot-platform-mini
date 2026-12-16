@@ -11,6 +11,7 @@ from robot_platform.application.logging import log_json
 from robot_platform.domain.errors import DomainError
 from robot_platform.domain.geometry import Point2D, Pose, VelocityCommand
 from robot_platform.domain.navigation import (
+    TERMINAL,
     NavigationGoal,
     NavigationResult,
     NavigationState,
@@ -34,12 +35,6 @@ _MESSAGES = {
     "UNKNOWN_WAYPOINT": "неизвестная точка",
     "NO_PATH": "нет пути",
     "TIMEOUT": "точка не достигнута",
-}
-
-_TERMINAL = {
-    NavigationStatus.COMPLETED,
-    NavigationStatus.FAILED,
-    NavigationStatus.CANCELLED,
 }
 
 
@@ -121,7 +116,12 @@ class NavigationService:
     async def start_navigation(
         self, goal: NavigationGoal, hooks: RunObserver | None = None
     ) -> UUID:
-        """Строит маршрут и возвращает command_id, не дожидаясь приезда."""
+        """Строит маршрут и возвращает command_id, не дожидаясь приезда.
+
+        Завершённые проезды забываются здесь: повторный wait последней
+        команды ещё видит её результат, следующая команда старый id стирает.
+        """
+        self._forget_finished()
         command_id = uuid4()
         state = await self._robot.get_state()
         located = self._target(goal)
@@ -314,6 +314,7 @@ class NavigationService:
         message: str,
     ) -> UUID:
         """Сохраняет отказ до первого шага и всё равно отдаёт command_id."""
+        self._forget_finished()
         result = _result(
             command_id,
             NavigationStatus.FAILED,
@@ -354,6 +355,16 @@ class NavigationService:
             return
         self._lease.grant(session.command_id)
         session.regrant = False
+
+    def _forget_finished(self) -> None:
+        """Убирает проезды, у которых результат уже сохранён."""
+        finished = [
+            command_id
+            for command_id, session in self._sessions.items()
+            if session.result is not None
+        ]
+        for command_id in finished:
+            del self._sessions[command_id]
 
     def _session(self, command_id: UUID) -> _Session:
         """Находит проезд или сообщает, что такой команды нет."""
@@ -434,7 +445,7 @@ class NavigationService:
         """Запоминает терминальный результат и пишет последний tick проезда."""
         session.result = result
         session.status = result.status
-        if result.status in _TERMINAL:
+        if result.status in TERMINAL:
             await self._log_tick(state, session, final=True)
         return result
 

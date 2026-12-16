@@ -176,7 +176,7 @@ def test_stop_robot_with_action_intent_is_rejected() -> None:
 
 
 def test_unknown_waypoint_stops_the_task() -> None:
-    """Неизвестная точка даёт UNKNOWN_WAYPOINT, хвост плана не едет."""
+    """Прямой проезд к чужой точке даёт UNKNOWN_WAYPOINT. План с ней задачу не создаёт."""
 
     async def run() -> None:
         stack = build_manual_stack(ROOT, mode="manual")
@@ -185,15 +185,69 @@ def test_unknown_waypoint_stops_the_task() -> None:
         assert direct.status is NavigationStatus.FAILED
         assert direct.error_code == "UNKNOWN_WAYPOINT"
         task = await stack.application.submit_command(_RETURN)
-        assert task is not None
-        assert task.status is TaskStatus.FAILED
-        assert task.error == "UNKNOWN_WAYPOINT"
-        assert task.steps[0].status is StepStatus.FAILED
-        assert task.steps[1].status is StepStatus.SKIPPED
-        assert task.result.visits == []
+        assert task is None
+        assert stack.application.tasks == []
         assert stack.simulator.simulation_time == 0.0
 
     asyncio.run(run())
+
+
+def test_next_navigation_forgets_a_finished_command() -> None:
+    """Повторный wait последней команды ещё видит отказ. Следующая команда стирает id."""
+
+    async def run() -> None:
+        stack = build_manual_stack(ROOT, mode="manual")
+        await stack.adapter.connect()
+        rejected = await stack.navigation.go_to_waypoint("no_such")
+        again = await stack.navigation.wait_navigation_result(rejected.command_id)
+        assert again.status is NavigationStatus.FAILED
+        assert again.error_code == "UNKNOWN_WAYPOINT"
+        command_id = await stack.navigation.start_to_waypoint("eastern_entrance")
+        with pytest.raises(DomainError, match="неизвестная команда навигации"):
+            await stack.navigation.get_navigation_status(rejected.command_id)
+        status = await stack.navigation.get_navigation_status(command_id)
+        assert status.status is NavigationStatus.ACTIVE
+        assert stack.simulator.simulation_time == 0.0
+
+    asyncio.run(run())
+
+
+def test_task_journal_keeps_the_current_task_and_a_terminal_tail() -> None:
+    """В журнале не больше 32 терминальных задач, текущая из хвоста не выпадает."""
+    stack = build_manual_stack(ROOT, mode="manual")
+    now = datetime.now(UTC)
+    finished: list[Task] = []
+    for index in range(32):
+        task = Task(
+            description=str(index),
+            created_at=now,
+            steps=[StepRecord(skill="get_robot_state")],
+        )
+        stack.application.bind_new_task(task)
+        task.mark(TaskStatus.RUNNING, now=now)
+        task.mark(TaskStatus.COMPLETED, now=now)
+        finished.append(task)
+    current = Task(
+        description="current",
+        created_at=now,
+        steps=[StepRecord(skill="get_robot_state")],
+    )
+    current.mark(TaskStatus.RUNNING, now=now)
+    current.mark(TaskStatus.COMPLETED, now=now)
+    stack.application.bind_new_task(current)
+    assert stack.application.task is current
+    assert current in stack.application.tasks
+    assert finished[0] not in stack.application.tasks
+    assert stack.application.get_task(current.task_id) is current
+    assert stack.application.get_task(finished[0].task_id) is None
+    terminal = [
+        item
+        for item in stack.application.tasks
+        if item.status
+        in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
+    ]
+    assert len(terminal) == 32
+    assert len(stack.application.tasks) == 32
 
 
 def test_blocked_cell_on_the_route_is_a_path_error(

@@ -23,6 +23,10 @@ class TaskStatus(StrEnum):
     CANCELLED = "CANCELLED"
 
 
+# Статусы, после которых задача больше не едет.
+TERMINAL = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+
+
 class StepStatus(StrEnum):
     """Статус одного шага плана."""
 
@@ -105,7 +109,7 @@ class Task(BaseModel):
         self.status = status
         if status is TaskStatus.RUNNING:
             self.started_at = now
-        if status in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}:
+        if status in TERMINAL:
             self.finished_at = now
         if error is not None:
             self.error = error

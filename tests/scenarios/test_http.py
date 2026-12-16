@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from robot_platform.api.app import create_app
+
+_API_KEY = "test-key"
+_KEY_HEADER = {"X-API-Key": _API_KEY}
 from robot_platform.composition import build_manual_stack
+from robot_platform.domain.task import StepRecord, Task, TaskStatus
 
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = json.loads(
@@ -47,8 +53,8 @@ WING = [
 def test_routes_statuses_and_error_shape() -> None:
     """Каждый маршрут отдаёт свой статус, а отказ — одно и то же тело."""
     stack = build_manual_stack(ROOT, mode="manual")
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         _assert_ok(client.get("/api/v1/health"), 200)
         _assert_ok(client.get("/api/v1/health/ready"), 200)
         app.state.runtime.ready = False
@@ -84,17 +90,15 @@ def test_routes_statuses_and_error_shape() -> None:
             400,
             "BAD_REQUEST",
         )
-        accepted = _assert_ok(
+        _assert_error(
             client.post(
                 "/api/v1/robots/inspection_robot_01/navigation",
                 json={"target_waypoint_id": "missing_point"},
             ),
-            202,
+            400,
+            "BAD_REQUEST",
         )
-        failed = _assert_ok(client.get(f"/api/v1/tasks/{accepted['task_id']}"), 200)
-        assert failed["status"] == "FAILED"
-        assert failed["error"] == "UNKNOWN_WAYPOINT"
-        assert failed["report"]["partial"] is True
+        assert app.state.runtime.stack.application.tasks == []
         assert client.get("/api/v1/simulation/state").json()["simulation_time"] == 0
 
         stopped = _assert_ok(
@@ -155,7 +159,7 @@ def test_routes_statuses_and_error_shape() -> None:
             400,
             "BAD_REQUEST",
         )
-        assert len(stack.application.tasks) == 1
+        assert stack.application.tasks == []
         _assert_error(
             client.post(
                 "/api/v1/agent/command",
@@ -197,6 +201,15 @@ def test_routes_statuses_and_error_shape() -> None:
         assert moved["tick"] == 1
         assert moved["simulation_time"] > frozen
 
+        remembered = Task(
+            description="remembered",
+            created_at=datetime.now(UTC),
+            steps=[StepRecord(skill="get_robot_state")],
+        )
+        stack.application.bind_new_task(remembered)
+        now = datetime.now(UTC)
+        remembered.mark(TaskStatus.RUNNING, now=now)
+        remembered.mark(TaskStatus.COMPLETED, now=now)
         reset = _assert_ok(client.post("/api/v1/simulation/reset"), 200)
         assert reset["simulation_time"] == 0
         assert reset["tick"] == 0
@@ -210,7 +223,7 @@ def test_routes_statuses_and_error_shape() -> None:
             ]
             == 100
         )
-        assert client.get(f"/api/v1/tasks/{failed['task_id']}").status_code == 200
+        assert client.get(f"/api/v1/tasks/{remembered.task_id}").status_code == 200
 
         world = _assert_ok(client.get("/api/v1/simulation/world"), 200)
         document = json.loads(
@@ -276,6 +289,8 @@ def test_routes_statuses_and_error_shape() -> None:
         assert "/api/v1/health" in schema["paths"]
         assert "/api/v1/simulation/step" in schema["paths"]
         assert "/docs" not in schema["paths"]
+        assert schema["components"]["securitySchemes"]["ApiKey"]["name"] == "X-API-Key"
+        assert schema["paths"]["/api/v1/health"]["get"]["security"] == [{"ApiKey": []}]
 
         page = client.get("/map")
         assert page.status_code == 200
@@ -283,14 +298,35 @@ def test_routes_statuses_and_error_shape() -> None:
         for token in ("/stop", "/navigation", "/command", "/step"):
             assert token not in page.text
         assert 'id="lidar-failed"' in page.text
+        assert 'id="api-key"' in page.text
+        assert "X-API-Key" in page.text
         assert "/api/v1/simulation/faults" in page.text
         assert world_url_present(page.text)
 
 
+def test_missing_api_key_is_rejected() -> None:
+    """Маршрут без верного ключа отвечает 401. Документация и карта ключ не требуют."""
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app) as client:
+        _assert_error(client.get("/api/v1/health"), 401, "UNAUTHORIZED")
+        _assert_error(
+            client.get("/api/v1/health", headers={"X-API-Key": "other"}),
+            401,
+            "UNAUTHORIZED",
+        )
+        assert client.get("/openapi.json").status_code == 200
+        assert client.get("/docs").status_code == 200
+        assert client.get("/map").status_code == 200
+        stopped = client.post("/api/v1/robots/inspection_robot_01/stop")
+        assert stopped.status_code == 401
+    with TestClient(app, headers=_KEY_HEADER) as client:
+        assert client.get("/api/v1/health").status_code == 200
+
+
 def test_prompt_and_vocabulary_are_plain_text() -> None:
     """Промпт и словарь распознавания отдаются текстом с живыми переносами строк."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         prompt = client.get("/api/v1/agent/prompt", params={"text": "return to base"})
         assert prompt.status_code == 200
         assert prompt.headers["content-type"].startswith("text/plain")
@@ -314,9 +350,11 @@ def test_prompt_and_vocabulary_are_plain_text() -> None:
 def test_missing_map_does_not_block_readiness(tmp_path: Path) -> None:
     """Отсутствие страницы не делает профиль неготовым."""
     app = create_app(
-        build_manual_stack(ROOT, mode="manual"), map_path=tmp_path / "missing.html"
+        build_manual_stack(ROOT, mode="manual"),
+        api_key=_API_KEY,
+        map_path=tmp_path / "missing.html",
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers=_KEY_HEADER) as client:
         assert client.get("/api/v1/health/ready").status_code == 200
         _assert_error(client.get("/map"), 404, "NOT_FOUND")
 
@@ -325,8 +363,8 @@ def test_step_is_rejected_outside_manual() -> None:
     """fast не принимает ручной step и не едет до start."""
     stack = build_manual_stack(ROOT, mode="manual")
     stack.simulator.config = stack.simulator.config.model_copy(update={"mode": "fast"})
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         _assert_error(client.post("/api/v1/simulation/step"), 409, "MODE_CONFLICT")
         state = _assert_ok(client.post("/api/v1/simulation/start"), 200)
         assert state["mode"] == "fast"
@@ -335,34 +373,36 @@ def test_step_is_rejected_outside_manual() -> None:
 
 
 def test_realtime_factor_paces_and_rejects_a_bad_suffix() -> None:
-    """realtime_5 включает pacing и не принимает step. realtime_0 — неизвестный режим."""
+    """realtime_5 включает pacing и не принимает step. N вне 1..10 конфиг не принимает."""
     stack = build_manual_stack(ROOT, mode="manual")
     stack.simulator.config = stack.simulator.config.model_copy(
         update={"mode": "realtime_5"}
     )
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         _assert_error(client.post("/api/v1/simulation/step"), 409, "MODE_CONFLICT")
         state = _assert_ok(client.post("/api/v1/simulation/start"), 200)
         assert state["mode"] == "realtime_5"
         assert state["pacing"] is True
         assert state["simulation_time"] == 0
 
-    bad = build_manual_stack(ROOT, mode="manual")
-    bad.simulator.config = bad.simulator.config.model_copy(
-        update={"mode": "realtime_0"}
+    config = stack.simulator.config
+    payload = config.model_dump()
+    with pytest.raises(ValidationError, match="N от 1 до 10"):
+        config.model_validate({**payload, "mode": "realtime_0"})
+    with pytest.raises(ValidationError, match="N от 1 до 10"):
+        config.model_validate({**payload, "mode": "realtime_11"})
+    assert (
+        config.model_validate({**payload, "mode": "realtime_10"}).mode == "realtime_10"
     )
-    app = create_app(bad)
-    with TestClient(app) as client:
-        _assert_error(client.post("/api/v1/simulation/start"), 400, "BAD_REQUEST")
 
 
 def test_action_starts_pacing_without_a_separate_start() -> None:
     """202 на ACTION включает pacing и доводит план. UNKNOWN часы не трогает."""
     stack = build_manual_stack(ROOT, mode="manual")
     stack.simulator.config = stack.simulator.config.model_copy(update={"mode": "fast"})
-    app = create_app(stack)
-    with TestClient(app) as client:
+    app = create_app(stack, api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         _assert_error(
             client.post(
                 "/api/v1/agent/command",
@@ -397,8 +437,8 @@ def test_action_starts_pacing_without_a_separate_start() -> None:
 
 def test_two_actions_conflict_and_cancel_is_idempotent() -> None:
     """Второе движение получает 409. Повтор отмены не меняет finished_at."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         first = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(HOP)), 202
         )
@@ -426,8 +466,8 @@ def test_two_actions_conflict_and_cancel_is_idempotent() -> None:
 
 def test_stop_latches_before_the_task_can_keep_moving() -> None:
     """STOP обнуляет скорость сразу и не ждёт окончания плана."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         accepted = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(HOP)), 202
         )
@@ -445,8 +485,8 @@ def test_stop_latches_before_the_task_can_keep_moving() -> None:
 
 def test_confirm_requires_the_paused_running_task() -> None:
     """Подтверждение принимает только текущую задачу и только на паузе."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         accepted = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(HOP)), 202
         )
@@ -466,8 +506,8 @@ def test_confirm_requires_the_paused_running_task() -> None:
 
 def test_start_after_pause_keeps_the_old_lease_dead() -> None:
     """Без подтверждения start пускает часы, а старое право скорость не поднимает."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         accepted = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(HOP)), 202
         )
@@ -487,8 +527,8 @@ def test_start_after_pause_keeps_the_old_lease_dead() -> None:
 
 def test_confirm_then_start_continues_the_same_plan() -> None:
     """После паузы confirm и start доводят тот же план до базы."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         accepted = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(HOP)), 202
         )
@@ -511,8 +551,8 @@ def test_confirm_then_start_continues_the_same_plan() -> None:
 @pytest.mark.skip(reason="too long")
 def test_successful_inspection_over_http() -> None:
     """§17.1: один план доходит до базы, отчёт полный, второй задачи нет."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         accepted = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(PLAN)), 202
         )
@@ -532,8 +572,8 @@ def test_successful_inspection_over_http() -> None:
 @pytest.mark.skip(reason="too long")
 def test_lidar_failure_keeps_a_partial_report() -> None:
     """§17.2: отказ после входа, latch, новая задача и два разных отчёта."""
-    app = create_app(build_manual_stack(ROOT, mode="manual"))
-    with TestClient(app) as client:
+    app = create_app(build_manual_stack(ROOT, mode="manual"), api_key=_API_KEY)
+    with TestClient(app, headers=_KEY_HEADER) as client:
         accepted = _assert_ok(
             client.post("/api/v1/agent/command", json=_command(PLAN)), 202
         )

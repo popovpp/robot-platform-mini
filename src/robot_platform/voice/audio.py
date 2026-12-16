@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -88,9 +87,8 @@ def resample(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
 
 
 def report_text_mode(reason: str) -> None:
-    """Пишет заметное сообщение: голоса нет, остаётся текстовый режим."""
+    """Пишет в журнал: голоса нет, остаётся текстовый режим."""
     logging.getLogger("robot_platform.voice").error("%s (%s)", _TEXT_MODE, reason)
-    print(_TEXT_MODE, file=sys.stderr, flush=True)
 
 
 def probe_device(open_device: Callable[[], str] | None = None) -> bool:

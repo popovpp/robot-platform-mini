@@ -279,6 +279,7 @@ class StopBody(BaseModel):
 
 API_ERRORS: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorBody},
+    401: {"model": ErrorBody},
     404: {"model": ErrorBody},
     409: {"model": ErrorBody},
     422: {"model": ErrorBody},

@@ -1,6 +1,7 @@
 # Длина одного такта симуляции. В realtime от него считается пауза.
 dt_s: 0.05
 # Часы: fast без пауз, manual по step, realtime и realtime_N с pacing.
+# N — целое от 1 до 10.
 mode: realtime_8
 # Зерно повторяемых сценариев.
 seed: 1
