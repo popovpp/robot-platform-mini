@@ -9,10 +9,15 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.167.0",
+    "faster-whisper==1.2.1",
+    "llama-cpp-python==0.3.38",
+    "piper-tts==1.9.1",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "pyyaml>=6.0.4",
+    "sounddevice==0.5.6",
     "uvicorn>=0.56.0",
+    "webrtcvad-wheels==2.0.14.post1",
 ]
 
 [project.scripts]
@@ -38,6 +43,10 @@ module-name = "robot_platform"
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-m 'not smoke'"
+markers = [
+    "smoke: живой вызов локальной модели, не входит в обычный прогон",
+]
 
 [tool.pylint.typecheck]
 ignored-classes = ["FieldInfo", "pydantic.fields.FieldInfo"]

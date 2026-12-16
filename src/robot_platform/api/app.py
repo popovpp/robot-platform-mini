@@ -12,13 +12,17 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response, Security
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.security import APIKeyHeader
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from robot_platform.agent.command import accept_command
+from robot_platform.agent.planner import _request_prompt
+from robot_platform.api.auth import HEADER_NAME, key_matches
 from robot_platform.api.drive import (
     manual_step,
     release_waiting_tick,
@@ -58,10 +62,24 @@ from robot_platform.application.logging import log_json
 from robot_platform.composition import ManualStack
 from robot_platform.domain.errors import DomainError
 from robot_platform.domain.geometry import Pose
-from robot_platform.domain.task import Task, TaskStatus
+from robot_platform.domain.task import TERMINAL, Task
+from robot_platform.voice.lexicon import initial_prompt
+from robot_platform.voice.session import startup_line
 
 _MAP = Path(__file__).resolve().parent / "static" / "map.html"
 _ROBOT = "inspection_robot_01"
+_API_KEY_HEADER = APIKeyHeader(
+    name=HEADER_NAME,
+    scheme_name="ApiKey",
+    description="Ключ ROBOT_PLATFORM_API_KEY из локального файла .env.",
+    auto_error=False,
+)
+_PLAIN: dict[int | str, dict[str, Any]] = {
+    200: {
+        "content": {"text/plain": {"schema": {"type": "string"}}},
+        "description": "Текст с переводами строк, как его видит модель.",
+    }
+}
 
 
 @dataclass
@@ -69,6 +87,7 @@ class ApiRuntime:
     """Состояние HTTP-процесса: стек, готовность и лаг цикла."""
 
     stack: ManualStack
+    api_key: str
     shutdown_budget_s: float
     map_path: Path
     ready: bool = False
@@ -98,13 +117,17 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 def create_app(
     stack: ManualStack,
     *,
+    api_key: str,
     shutdown_budget_s: float = 10,
     map_path: Path | None = None,
 ) -> FastAPI:
     """Собирает API вокруг уже созданного стека и вооружает внешние часы."""
+    if not api_key:
+        raise ValueError("API key is empty")
     stack.gate.arm()
     runtime = ApiRuntime(
         stack=stack,
+        api_key=api_key,
         shutdown_budget_s=shutdown_budget_s,
         map_path=_MAP if map_path is None else map_path,
     )
@@ -115,7 +138,18 @@ def create_app(
         app.state.runtime = runtime
         runtime.accepting = True
         await stack.adapter.connect()
-        runtime.ready = True
+        runtime.ready = stack.model_ready
+        if stack.scheduler is not None:
+            stack.scheduler.start()
+        if stack.voice is not None:
+            await stack.voice.open()
+        plan = None
+        if stack.planner is not None:
+            plan = await stack.planner.warm_up()
+        if stack.voice is not None:
+            line = startup_line(plan)
+            if line is not None:
+                await stack.voice.speak(line)
         stop = asyncio.Event()
         pace_task = asyncio.create_task(run_pacing(stack, stop))
         try:
@@ -125,18 +159,23 @@ def create_app(
             runtime.ready = False
             stack.gate.pacing = False
             stop.set()
+            if stack.voice is not None:
+                await stack.voice.close()
             await _stop_drive(runtime)
             stack.gate.wake_all()
             if not pace_task.done():
                 pace_task.cancel()
             with suppress(asyncio.CancelledError):
                 await pace_task
+            await _stop_inference(runtime)
 
     app = FastAPI(
         title="Robot Platform",
         version="0.1.0",
         description=(
-            "Профиль core: симулятор, Safety, задачи и read-only карта. "
+            "Профиль core: симулятор, Safety и задачи. "
+            "Страница карты показывает площадку, чекбокс отказа LiDAR шлёт "
+            "POST /api/v1/simulation/faults. "
             "Спецификация собрана из моделей этого процесса."
         ),
         lifespan=lifespan,
@@ -144,13 +183,22 @@ def create_app(
     app.state.runtime = runtime
     app.add_middleware(RequestIdMiddleware)
     app.include_router(_router())
+    app.include_router(_pages())
     _install_handlers(app)
     return app
 
 
+def _require_api_key(
+    request: Request, presented: str | None = Security(_API_KEY_HEADER)
+) -> None:
+    """Отклоняет запрос, если заголовок X-API-Key не совпал с ключом процесса."""
+    if not key_matches(presented, _runtime(request).api_key):
+        raise ApiError(401, "UNAUTHORIZED", "Нужен ключ API.")
+
+
 def _router() -> APIRouter:
-    """Собирает маршруты §13 и страницу карты."""
-    router = APIRouter(responses=API_ERRORS)
+    """Собирает маршруты §13. Каждый требует ключ из заголовка X-API-Key."""
+    router = APIRouter(dependencies=[Depends(_require_api_key)], responses=API_ERRORS)
 
     @router.get("/api/v1/health", response_model=HealthBody, tags=["health"])
     def health() -> HealthBody:
@@ -271,15 +319,19 @@ def _router() -> APIRouter:
     async def agent_command(
         body: AgentCommand, request: Request, response: Response
     ) -> CommandBody:
-        """Принимает план. ACTION получает 202, вопрос и UNKNOWN — 200."""
-        if body.plan is None:
-            raise ApiError(
-                503, "PLANNER_UNAVAILABLE", "В профиле core нет планировщика."
-            )
-        accepted = await _runtime(request).stack.application.open_command(
-            body.plan,
-            description=body.text,
+        """Принимает план. ACTION получает 202 и тот же pacing, что simulation/start."""
+        stack = _runtime(request).stack
+
+        def begin_motion() -> None:
+            """Включает часы принятой задачи до выдачи права движения."""
+            start_pacing(stack)
+
+        accepted = await accept_command(
+            stack,
+            text=body.text,
+            plan=body.plan,
             request_id=_request_uuid(),
+            before_motion=begin_motion,
         )
         response.status_code = 200 if accepted.task is None else 202
         task_id = None if accepted.task is None else accepted.task.task_id
@@ -287,7 +339,34 @@ def _router() -> APIRouter:
             task_id=task_id,
             intent=accepted.intent,
             clarification_question=accepted.clarification_question,
+            response=accepted.response,
         )
+
+    @router.get(
+        "/api/v1/agent/prompt",
+        response_class=PlainTextResponse,
+        responses=_PLAIN,
+        tags=["agent"],
+    )
+    def agent_prompt(
+        request: Request,
+        text: str = Query(
+            default="", description="Текст команды. Пустая строка допустима."
+        ),
+    ) -> PlainTextResponse:
+        """Возвращает полный промпт планировщика для этой команды."""
+        world = _runtime(request).stack.world
+        return PlainTextResponse(_request_prompt(text, world))
+
+    @router.get(
+        "/api/v1/agent/recognition-vocabulary",
+        response_class=PlainTextResponse,
+        responses=_PLAIN,
+        tags=["agent"],
+    )
+    def recognition_vocabulary(request: Request) -> PlainTextResponse:
+        """Возвращает подсказку Whisper: словарь и примеры команд."""
+        return PlainTextResponse(initial_prompt(_runtime(request).stack.world))
 
     @router.get("/api/v1/tasks/{task_id}", response_model=TaskBody, tags=["tasks"])
     def read_task(task_id: UUID, request: Request) -> TaskBody:
@@ -306,6 +385,17 @@ def _router() -> APIRouter:
         current = stack.application.task
         if current is not None and current.task_id == task.task_id:
             await stack.application.cancel_current_task()
+        return _task_view(task)
+
+    @router.post(
+        "/api/v1/tasks/{task_id}/confirm",
+        response_model=TaskBody,
+        tags=["tasks"],
+    )
+    def confirm_task(task_id: UUID, request: Request) -> TaskBody:
+        """На паузе помечает текущую задачу к возврату права движения."""
+        _require_task(request, task_id)
+        task = _runtime(request).stack.application.confirm_task(task_id)
         return _task_view(task)
 
     @router.post(
@@ -401,16 +491,21 @@ def _router() -> APIRouter:
 
     @router.get("/api/v1/metrics", response_model=MetricsBody, tags=["metrics"])
     def metrics(request: Request) -> MetricsBody:
-        """Снимок метрик процесса. Время inference в core пустое."""
+        """Снимок метрик процесса. В core очередь и время inference пустые."""
         runtime = _runtime(request)
         stack = runtime.stack
+        scheduler = stack.scheduler
+        inference_s = None if scheduler is None else scheduler.inference_s
+        inference_queue_length = (
+            None if scheduler is None else scheduler.inference_queue_length
+        )
+        inference_queue_wait_s = (
+            None if scheduler is None else scheduler.inference_queue_wait_s
+        )
+        voice = stack.voice if stack.voice is not None and stack.voice.enabled else None
         current = stack.application.task
         active = None
-        if current is not None and current.status not in {
-            TaskStatus.COMPLETED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        }:
+        if current is not None and current.status not in TERMINAL:
             active = current.task_id
         rss_bytes, cpu_time_s = _process_usage()
         return MetricsBody(
@@ -420,14 +515,27 @@ def _router() -> APIRouter:
             last_tick_duration_s=stack.adapter.last_tick_duration_s,
             event_loop_lag_s=runtime.event_loop_lag_s,
             event_queue_length=len(stack.bus),
-            inference_s=None,
+            inference_queue_length=inference_queue_length,
+            inference_queue_wait_s=inference_queue_wait_s,
+            inference_s=inference_s,
+            asr_s=None if voice is None else voice.asr_s,
+            tts_first_s=None if voice is None else voice.tts_first_s,
+            tts_s=None if voice is None else voice.tts_s,
+            barge_in_s=None if voice is None else voice.barge_in_s,
             rss_bytes=rss_bytes,
             cpu_time_s=cpu_time_s,
         )
 
+    return router
+
+
+def _pages() -> APIRouter:
+    """Страница карты. Браузер открывает её без заголовка, ключ вводит на странице."""
+    router = APIRouter()
+
     @router.get("/map", include_in_schema=False)
     def map_page(request: Request) -> FileResponse:
-        """Отдаёт read-only карту. Это не панель управления."""
+        """Отдаёт страницу карты. Чекбокс отказа LiDAR шлёт POST /api/v1/simulation/faults."""
         path = _runtime(request).map_path
         if not path.is_file():
             raise ApiError(404, "NOT_FOUND", "Страница карты не найдена.")
@@ -549,6 +657,20 @@ async def _sample_lag(runtime: ApiRuntime) -> None:
     started = asyncio.get_running_loop().time()
     await asyncio.sleep(0)
     runtime.event_loop_lag_s = asyncio.get_running_loop().time() - started
+
+
+async def _stop_inference(runtime: ApiRuntime) -> None:
+    """Отменяет очередь и ждёт backend. Неуспевший вызов модель не выгружает."""
+    scheduler = runtime.stack.scheduler
+    if scheduler is None:
+        return
+    finished = await scheduler.shutdown(runtime.shutdown_budget_s)
+    if not finished:
+        log_json("inference", "SHUTDOWN_TIMEOUT")
+        return
+    manager = runtime.stack.manager
+    if manager is not None:
+        manager.close()
 
 
 async def _stop_drive(runtime: ApiRuntime) -> None:

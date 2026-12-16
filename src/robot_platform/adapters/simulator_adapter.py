@@ -105,6 +105,11 @@ class SimulatorAdapter:
         if not enabled:
             self._safety.note_sensor_recovered(sensor_id)
 
+    @property
+    def paused(self) -> bool:
+        """Истина, пока симуляция заморожена."""
+        return self._simulator.paused
+
     def pause(self) -> None:
         """Замораживает время симуляции и позу."""
         self._simulator.pause()

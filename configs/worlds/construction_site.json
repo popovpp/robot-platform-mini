@@ -20,6 +20,7 @@
   ],
   "waypoints": [
     {"waypoint_id": "base", "name": "Base", "x": 2, "y": 2},
+    {"waypoint_id": "near_base", "name": "Near base", "x": 4, "y": 2},
     {"waypoint_id": "eastern_entrance", "name": "Eastern entrance", "x": 20, "y": 10},
     {"waypoint_id": "eastern_waypoint_1", "name": "Eastern waypoint 1", "x": 24, "y": 6},
     {"waypoint_id": "eastern_waypoint_2", "name": "Eastern waypoint 2", "x": 26, "y": 12},

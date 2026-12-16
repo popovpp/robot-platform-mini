@@ -1,18 +1,29 @@
+# Профиль процесса: core без моделей, text с LLM, voice с голосом.
 profile: core
 
 configs:
+  # Шаг симуляции, кинематика, батарея и LiDAR.
   simulator: configs/simulator.yaml
+  # Сетка планировщика пути и контроллер подъезда к цели.
   navigation: configs/navigation.yaml
+  # Свежесть LiDAR, запас корпуса, watchdog и порог заряда.
   safety: configs/safety.yaml
+  # Пути и лимиты LLM, ASR и TTS.
   models: configs/models.yaml
+  # Геометрия мира: размеры, препятствия, зоны и точки.
   world: configs/worlds/construction_site.json
 
 api:
+  # Адрес, на котором слушает один worker.
   host: 127.0.0.1
+  # Порт REST API.
   port: 8000
 
 logging:
+  # Имя уровня журнала: DEBUG, INFO, WARNING, ERROR, CRITICAL.
   level: INFO
+  # true пишет одну JSON-строку на запись, false — обычный текст.
   json: true
 
+# Сколько секунд ждать завершения текущего вызова модели при остановке.
 shutdown_budget_s: 10

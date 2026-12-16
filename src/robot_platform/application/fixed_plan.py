@@ -34,10 +34,9 @@ from robot_platform.skills.registry import skill_registry
 class Intent(StrEnum):
     """Тип намерения в структурированном плане."""
 
-    QUERY = "QUERY"
     ACTION = "ACTION"
-    CONTROL = "CONTROL"
     STOP = "STOP"
+    INITIALIZE = "INITIALIZE"
     CLARIFICATION = "CLARIFICATION"
     UNKNOWN = "UNKNOWN"
 
@@ -72,29 +71,58 @@ class PlanHost(Protocol):
     async def emergency_stop(self) -> StopResult:
         """Ставит latch через Safety и гасит скорость."""
 
+    def announce(self, text: str) -> None:
+        """Принимает фразу завершения. Голос может её произнести."""
+
 
 def validate_fixed_plan(plan: FixedPlan, world: World) -> None:
     """Проверяет сочетание intent, skills реестра и ключей мира."""
     if plan.intent is Intent.ACTION and not plan.actions:
-        raise DomainError("ACTION требует непустой список действий")
+        raise DomainError("ACTION requires a non-empty action list")
     if plan.intent is Intent.CLARIFICATION and (
         plan.actions or not plan.clarification_question
     ):
-        raise DomainError("CLARIFICATION требует вопрос и пустые действия")
-    if plan.intent is Intent.UNKNOWN and plan.actions:
-        raise DomainError("UNKNOWN не исполняет действия")
+        raise DomainError("CLARIFICATION requires a question and empty actions")
+    if plan.intent is Intent.UNKNOWN:
+        raise DomainError("UNKNOWN cannot be interpreted")
+    if plan.intent is Intent.INITIALIZE and (
+        len(plan.actions) != 1
+        or plan.actions[0].skill != "warm_up"
+        or plan.actions[0].parameters
+        or plan.clarification_question
+    ):
+        raise DomainError("INITIALIZE requires only warm_up")
+    if (
+        any(action.skill == "warm_up" for action in plan.actions)
+        and plan.intent is not Intent.INITIALIZE
+    ):
+        raise DomainError("warm_up requires intent INITIALIZE")
+    if any(action.skill == "stop_robot" for action in plan.actions) and (
+        plan.intent != Intent.STOP or len(plan.actions) != 1
+    ):
+        raise DomainError("stop_robot must be the only action in a STOP plan")
     registry = skill_registry()
     for action in plan.actions:
         spec = registry.get(action.skill)
         if spec is None:
-            raise DomainError(f"неизвестный skill {action.skill}")
+            raise DomainError(f"unknown skill {action.skill}")
         keys = set(action.parameters)
         missing = spec.required - keys
         extra = keys - spec.required - spec.optional
         if missing or extra:
-            raise DomainError(f"неверные параметры {action.skill}")
+            raise DomainError(f"invalid parameters for {action.skill}")
         if action.skill == "inspect_area":
-            world.area(action.parameters["area_id"])
+            area_id = action.parameters["area_id"]
+            try:
+                world.area(area_id)
+            except DomainError as exc:
+                raise DomainError(f"unknown area {area_id}") from exc
+        if action.skill == "navigate_to_waypoint":
+            waypoint_id = action.parameters["waypoint_id"]
+            try:
+                world.waypoint(waypoint_id)
+            except DomainError as exc:
+                raise DomainError(f"unknown waypoint {waypoint_id}") from exc
 
 
 class _PlanCancelled(Exception):
@@ -115,13 +143,13 @@ async def run_fixed_plan(
     source: TaskSource = TaskSource.SYSTEM,
     request_id: UUID | None = None,
 ) -> Task | None:
-    """Исполняет план движения. QUERY, CLARIFICATION и UNKNOWN задачу не создают."""
+    """Исполняет план движения. CLARIFICATION и INITIALIZE задачу не создают."""
     try:
         plan = parse_fixed_plan(payload)
         validate_fixed_plan(plan, world)
     except (ValidationError, DomainError):
         return None
-    if plan.intent in {Intent.QUERY, Intent.CLARIFICATION, Intent.UNKNOWN}:
+    if plan.intent in {Intent.CLARIFICATION, Intent.INITIALIZE}:
         return None
     if plan.intent is Intent.STOP:
         if host is None:
@@ -156,13 +184,16 @@ async def run_fixed_plan(
                 action, world, navigation, robot, visits, hooks, host, task
             )
         except _PlanCancelled:
-            return _log_terminal(_finish_cancelled(task, index, visits))
+            finished = _finish_cancelled(task, index, visits)
+            # Сама задача отмены уже не повторяет «Task cancelled».
+            notify = None if action.skill == "cancel_current_task" else host
+            return _log_terminal(finished, notify)
         except DomainError as error:
-            return _log_terminal(_finish_failed(task, index, visits, str(error)))
+            return _log_terminal(_finish_failed(task, index, visits, str(error)), host)
         task.steps[index].status = StepStatus.COMPLETED
     task.result = TaskResult(visits=visits)
     task.mark(TaskStatus.COMPLETED, now=datetime.now(UTC))
-    return _log_terminal(task)
+    return _log_terminal(task, host)
 
 
 async def _run_action(
@@ -211,6 +242,8 @@ async def _run_action(
         await robot.get_sensor_data("battery")
         return
     if action.skill == "get_task_status":
+        return
+    if action.skill == "warm_up":
         return
     raise DomainError(f"неизвестный skill {action.skill}")
 
@@ -295,8 +328,20 @@ def _finish_failed(
     return task
 
 
-def _log_terminal(task: Task) -> Task:
-    """Пишет терминальный статус задачи одной строкой."""
+def terminal_notice(status: TaskStatus, error: str | None) -> str:
+    """Собирает фразу завершения. В ответ команды она не входит."""
+    if status is TaskStatus.COMPLETED:
+        return "Task completed."
+    if status is TaskStatus.CANCELLED:
+        return "Task cancelled."
+    if error:
+        return f"Task failed. {error}"
+    return "Task failed."
+
+
+def _log_terminal(task: Task, host: PlanHost | None = None) -> Task:
+    """Пишет терминальный статус и сохраняет фразу завершения в задаче."""
+    task.notice = terminal_notice(task.status, task.error)
     log_json(
         "application",
         "task terminal",
@@ -304,6 +349,8 @@ def _log_terminal(task: Task) -> Task:
         status=task.status.value,
         error=task.error,
     )
+    if host is not None:
+        host.announce(task.notice)
     return task
 
 

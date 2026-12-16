@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from robot_platform.api.drive import release_waiting_tick
 from robot_platform.composition import build_manual_stack
 from robot_platform.simulator.config import realtime_factor
 
@@ -95,11 +96,14 @@ def test_realtime_keeps_dt_when_the_step_is_late() -> None:
 
 
 def test_realtime_factor_reads_a_positive_integer_suffix() -> None:
-    """realtime_N — целое N от 1. Ноль, дробь и чужие имена множителя не дают."""
+    """realtime_N — целое N от 1 до 10. Ноль, 11, дробь и чужие имена множителя не дают."""
     assert realtime_factor("realtime") == 1
     assert realtime_factor("realtime_1") == 1
     assert realtime_factor("realtime_5") == 5
+    assert realtime_factor("realtime_8") == 8
+    assert realtime_factor("realtime_10") == 10
     assert realtime_factor("realtime_0") is None
+    assert realtime_factor("realtime_11") is None
     assert realtime_factor("realtime_5.5") is None
     assert realtime_factor("realtime_") is None
     assert realtime_factor("fast") is None
@@ -135,5 +139,40 @@ def test_realtime_factor_waits_dt_divided_by_n(
         stack.adapter._tick_mark = time.monotonic() - 1
         await stack.adapter.pace()
         assert calls == []
+
+    asyncio.run(run())
+
+
+def test_a_claimed_tick_is_not_stepped_twice() -> None:
+    """Пока тик занят, второй проход не сдвигает симуляцию."""
+
+    async def run() -> None:
+        stack = build_manual_stack(ROOT, mode="manual")
+        stack.gate.arm()
+        await stack.adapter.connect()
+        waiter = asyncio.create_task(stack.gate.wait_turn())
+        await asyncio.sleep(0)
+        entered = asyncio.Event()
+        held = asyncio.Event()
+
+        async def owner() -> None:
+            """Забирает ход и держит его, пока второй проход не убедится в номере tick."""
+            assert stack.gate.claim() is not None
+            stack.adapter.step()
+            entered.set()
+            await held.wait()
+            stack.gate.release()
+
+        job = asyncio.create_task(owner())
+        await entered.wait()
+        ticks = stack.adapter.tick_count
+        stop = asyncio.create_task(release_waiting_tick(stack))
+        await asyncio.sleep(0)
+        assert stack.adapter.tick_count == ticks
+        held.set()
+        await stop
+        await job
+        assert await waiter
+        assert stack.adapter.tick_count == ticks
 
     asyncio.run(run())

@@ -7,23 +7,20 @@ import asyncio
 import sys
 from pathlib import Path
 
+from robot_platform.api.auth import read_api_key
 from robot_platform.api.server import serve
 from robot_platform.application.runner import run_core_profile
-from robot_platform.bootstrap import build_runtime, load_config, logger
+from robot_platform.bootstrap import build_runtime, load_config
 from robot_platform.composition import build_manual_stack
 from robot_platform.config import Profile
-
-_UNIMPLEMENTED = {
-    Profile.TEXT: "profile text is not implemented",
-    Profile.VOICE: "profile voice is not implemented",
-}
+from robot_platform.inference.wiring import attach_text_profile, attach_voice_profile
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, mode: str | None = None) -> int:
     """Загружает конфигурацию и для core ведёт план до терминальной задачи.
 
     Успешный core возвращает 0. Неуспешная задача возвращает 1.
-    Профили text и voice возвращают 2: они ещё не реализованы.
+    mode подменяет режим часов из simulator.yaml. Командная строка его не задаёт.
     """
     parser = argparse.ArgumentParser(prog="robot_platform")
     parser.add_argument("--config", required=True, type=Path)
@@ -36,14 +33,13 @@ def main(argv: list[str] | None = None) -> int:
 
     selected = Profile(args.profile) if args.profile is not None else None
     runtime = build_runtime(load_config(args.config, profile=selected))
-    log = logger()
-    if runtime.config.profile is not Profile.CORE:
-        log.error(_UNIMPLEMENTED[runtime.config.profile])
-        return 2
-
     config_path = args.config.expanduser().resolve()
     repo_root = config_path.parent.parent
-    stack = build_manual_stack(repo_root, runtime.config)
+    stack = build_manual_stack(repo_root, runtime.config, mode=mode)
+    if runtime.config.profile in {Profile.TEXT, Profile.VOICE}:
+        stack = attach_text_profile(stack, repo_root, runtime.config)
+    if runtime.config.profile is Profile.VOICE:
+        stack = attach_voice_profile(stack, repo_root, runtime.config)
     if args.plan is not None or args.fail_lidar_after is not None:
         plan_path = (
             args.plan or repo_root / "configs" / "plans" / "inspect_eastern_wing.json"
@@ -55,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
                 fail_lidar_after=args.fail_lidar_after,
             )
         )
-    serve(stack, runtime.config)
+    serve(stack, runtime.config, api_key=read_api_key(repo_root / ".env"))
     return 0
 
 

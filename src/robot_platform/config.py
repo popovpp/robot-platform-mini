@@ -40,6 +40,7 @@ class ConfigPaths(BaseModel):
     safety: str
     models: str
     world: str
+    voice: str = "configs/voice.yaml"
 
 
 class ApiConfig(BaseModel):

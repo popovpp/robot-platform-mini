@@ -4,12 +4,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from robot_platform.voice.session import VoiceSession
 
 from robot_platform.adapters.simulator_adapter import SimulatorAdapter
+from robot_platform.agent.planner import TextPlanner
 from robot_platform.application.control_gate import ControlGate
 from robot_platform.application.platform import Application
 from robot_platform.config import AppConfig
 from robot_platform.domain.world import World
+from robot_platform.inference.manager import ModelManager
+from robot_platform.inference.scheduler import Scheduler
 from robot_platform.infrastructure.event_bus import EventBus
 from robot_platform.navigation.service import NavigationService
 from robot_platform.safety.config import load_safety_config
@@ -34,6 +41,11 @@ class ManualStack:
     application: Application
     bus: EventBus
     gate: ControlGate
+    planner: TextPlanner | None = None
+    scheduler: Scheduler | None = None
+    manager: ModelManager | None = None
+    model_ready: bool = True
+    voice: VoiceSession | None = None
 
 
 def build_manual_stack(
@@ -44,7 +56,7 @@ def build_manual_stack(
 ) -> ManualStack:
     """Собирает мир, симулятор, Safety, адаптер, навигацию и Application.
 
-    mode подменяет режим часов из simulator.yaml. Процесс его не передаёт.
+    mode подменяет режим часов из simulator.yaml. Командная строка его не задаёт.
     """
     if config is None:
         simulator_path = repo_root / "configs" / "simulator.yaml"
@@ -58,7 +70,9 @@ def build_manual_stack(
         world_path = repo_root / config.configs.world
     simulator_config = load_simulator_config(simulator_path)
     if mode is not None:
-        simulator_config = simulator_config.model_copy(update={"mode": mode})
+        simulator_config = simulator_config.model_validate(
+            {**simulator_config.model_dump(), "mode": mode}
+        )
     navigation_config = load_navigation_config(navigation_path)
     safety_config = load_safety_config(safety_path)
     world = load_world(world_path, robot_radius_m=simulator_config.robot_radius_m)

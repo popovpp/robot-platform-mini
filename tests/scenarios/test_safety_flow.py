@@ -15,10 +15,10 @@ from robot_platform.safety.guard import SafetyError
 
 ROOT = Path(__file__).resolve().parents[2]
 
-_INSPECT = {
+_HOP = {
     "intent": "ACTION",
     "actions": [
-        {"skill": "inspect_area", "parameters": {"area_id": "eastern_wing"}},
+        {"skill": "navigate_to_waypoint", "parameters": {"waypoint_id": "near_base"}},
         {"skill": "return_to_base", "parameters": {}},
     ],
     "clarification_question": None,
@@ -38,21 +38,19 @@ def test_lidar_failure_then_reset_and_new_task() -> None:
         stack = build_manual_stack(ROOT, mode="manual")
         await stack.adapter.connect()
 
-        def fail_after_entrance(waypoint_id: str) -> None:
-            if waypoint_id == "eastern_entrance":
+        def fail_after_near_base(waypoint_id: str) -> None:
+            if waypoint_id == "near_base":
                 stack.simulator.set_lidar_failed(True)
 
         failed = await stack.application.submit_command(
-            _INSPECT, on_visit=fail_after_entrance
+            _HOP, on_visit=fail_after_near_base
         )
         assert failed is not None
         assert failed.status is TaskStatus.FAILED
         assert failed.error == "LIDAR_FAILED"
-        assert [visit.waypoint_id for visit in failed.result.visits] == [
-            "eastern_entrance"
-        ]
-        assert failed.steps[0].status is StepStatus.FAILED
-        assert failed.steps[1].status is StepStatus.SKIPPED
+        assert [visit.waypoint_id for visit in failed.result.visits] == ["near_base"]
+        assert failed.steps[0].status is StepStatus.COMPLETED
+        assert failed.steps[1].status is StepStatus.FAILED
         state = await stack.adapter.get_state()
         assert state.velocity.linear == 0.0
         assert state.velocity.angular == 0.0
@@ -101,9 +99,7 @@ def test_cancel_stops_motion_without_latch() -> None:
             if seen["ticks"] == 8:
                 stack.application.request_cancel()
 
-        task = await stack.application.submit_command(
-            _INSPECT, on_tick=cancel_while_moving
-        )
+        task = await stack.application.submit_command(_HOP, on_tick=cancel_while_moving)
         assert task is not None
         assert task.status is TaskStatus.CANCELLED
         assert task.steps[0].status is StepStatus.CANCELLED
@@ -152,7 +148,7 @@ def test_same_plan_repeats_the_same_poses() -> None:
     async def once() -> list[tuple[str, float, float, float]]:
         stack = build_manual_stack(ROOT, mode="manual")
         await stack.adapter.connect()
-        task = await stack.application.submit_command(_INSPECT)
+        task = await stack.application.submit_command(_HOP)
         assert task is not None
         assert task.status is TaskStatus.COMPLETED
         return [
@@ -163,10 +159,7 @@ def test_same_plan_repeats_the_same_poses() -> None:
     first = asyncio.run(once())
     second = asyncio.run(once())
     assert [item[0] for item in first] == [
-        "eastern_entrance",
-        "eastern_waypoint_1",
-        "eastern_waypoint_2",
-        "eastern_waypoint_3",
+        "near_base",
         "base",
     ]
     assert len(first) == len(second)

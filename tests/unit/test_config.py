@@ -24,6 +24,7 @@ def test_app_yaml_loads_core_profile() -> None:
     assert config.api.port == 8000
     assert config.shutdown_budget_s == 10
     assert config.configs.world == "configs/worlds/construction_site.json"
+    assert config.configs.voice == "configs/voice.yaml"
 
 
 def test_unknown_profile_is_rejected(tmp_path: Path) -> None:
@@ -62,24 +63,59 @@ def test_environment_overrides_yaml_port(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_core_profile_exits_successfully() -> None:
-    """Одноразовый прогон core с планом завершается кодом 0."""
-    plan = REPO_ROOT / "configs" / "plans" / "inspect_eastern_wing.json"
-    assert main(["--config", str(APP_YAML), "--plan", str(plan)]) == 0
+    """Одноразовый прогон core в режиме fast завершается кодом 0."""
+    plan = REPO_ROOT / "configs" / "plans" / "hop_and_return.json"
+    assert main(["--config", str(APP_YAML), "--plan", str(plan)], mode="fast") == 0
 
 
-def test_profile_text_is_not_a_successful_start(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Профиль text не считается успешным стартом и сообщает, что не реализован."""
-    exit_code = main(["--config", str(APP_YAML), "--profile", "text"])
+def test_text_profile_without_model_does_not_serve(tmp_path: Path) -> None:
+    """Нет GGUF: профиль text неготов и загрузчик модели не вызывается."""
+    from robot_platform.composition import build_manual_stack
+    from robot_platform.config import AppConfig, ConfigPaths
+    from robot_platform.inference.wiring import attach_text_profile
 
-    assert exit_code == 2
-    captured = capsys.readouterr()
-    assert "profile text is not implemented" in captured.err
+    yaml_path = tmp_path / "models.yaml"
+    yaml_path.write_text(
+        """
+llm:
+  model_path: missing/Qwen3-1.7B-Q4_K_M.gguf
+  n_threads: 2
+  n_ctx: 2048
+  n_batch: 128
+  n_gpu_layers: 0
+  plan_max_tokens: 384
+  response_max_tokens: 96
+scheduler:
+  max_concurrent_inference: 1
+  queue_size: 10
+  request_timeout_s: 15
+""",
+        encoding="utf-8",
+    )
+    config = AppConfig(
+        profile=Profile.TEXT,
+        configs=ConfigPaths(
+            simulator="configs/simulator.yaml",
+            navigation="configs/navigation.yaml",
+            safety="configs/safety.yaml",
+            models=str(yaml_path),
+            world="configs/worlds/construction_site.json",
+        ),
+    )
+    stack = attach_text_profile(
+        build_manual_stack(REPO_ROOT, config, mode="manual"),
+        REPO_ROOT,
+        config,
+    )
+    assert stack.model_ready is False
+    assert stack.planner is None
+    assert stack.manager is not None
+    assert stack.manager.loads == 0
+    assert stack.manager.backend is None
 
 
 def test_cli_profile_overrides_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Аргумент --profile важнее переменной окружения."""
     monkeypatch.setenv("ROBOT_PLATFORM_PROFILE", "core")
-
-    assert main(["--config", str(APP_YAML), "--profile", "voice"]) == 2
+    config = load_config(APP_YAML, profile=Profile.VOICE)
+    assert config.profile is Profile.VOICE

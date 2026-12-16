@@ -6,9 +6,11 @@ import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+_REALTIME_MAX = 10
 _REALTIME_N = re.compile(r"realtime_([1-9]\d*)\Z")
+_CLOCK_MODES = frozenset({"fast", "manual", "realtime"})
 
 
 class SimulatorConfig(BaseModel):
@@ -31,6 +33,16 @@ class SimulatorConfig(BaseModel):
     lidar_range_min_m: float = Field(gt=0)
     lidar_range_max_m: float = Field(gt=0)
 
+    @field_validator("mode")
+    @classmethod
+    def clock_mode(cls, value: str) -> str:
+        """Принимает fast, manual, realtime и realtime_N при N от 1 до 10."""
+        if value in _CLOCK_MODES or realtime_factor(value) is not None:
+            return value
+        raise ValueError(
+            "режим часов: fast, manual, realtime или realtime_N, N от 1 до 10"
+        )
+
 
 class NavigationConfig(BaseModel):
     """Параметры сетки и контроллера пути."""
@@ -48,14 +60,17 @@ class NavigationConfig(BaseModel):
 def realtime_factor(mode: str) -> int | None:
     """Возвращает множитель часов realtime. Для прочих режимов возвращает None.
 
-    Имя realtime означает 1. Имя realtime_N означает целое N начиная с 1.
+    Имя realtime означает 1. Имя realtime_N означает целое N от 1 до 10.
     """
     if mode == "realtime":
         return 1
     match = _REALTIME_N.fullmatch(mode)
     if match is None:
         return None
-    return int(match.group(1))
+    factor = int(match.group(1))
+    if factor > _REALTIME_MAX:
+        return None
+    return factor
 
 
 def load_simulator_config(path: Path) -> SimulatorConfig:

@@ -143,17 +143,19 @@ class TaskBody(BaseModel):
     steps: list[StepBody]
     result: TaskResultBody
     error: str | None
+    notice: str | None = None
     report: TaskReportBody
 
 
 class CommandBody(BaseModel):
-    """Ответ на команду агента. Для ACTION task_id заполнен."""
+    """Ответ на команду агента. Для ACTION task_id и фраза принятия заполнены."""
 
     model_config = ConfigDict(extra="forbid")
 
     task_id: UUID | None
     intent: str
     clarification_question: str | None
+    response: str | None
 
 
 class NavigationRequest(BaseModel):
@@ -175,12 +177,11 @@ class NavigationAccepted(BaseModel):
 
 
 class AgentCommand(BaseModel):
-    """Текст сессии и необязательный готовый план профиля core."""
+    """Текст команды и необязательный готовый план профиля core."""
 
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1)
-    session_id: UUID
     plan: dict[str, Any] | None = None
 
 
@@ -234,7 +235,7 @@ class WorldBody(BaseModel):
 
 
 class MetricsBody(BaseModel):
-    """Снимок метрик среза. Голосовых latency здесь нет."""
+    """Снимок метрик. Голосовые поля пустые, пока гарнитура не работает."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -244,7 +245,13 @@ class MetricsBody(BaseModel):
     last_tick_duration_s: float
     event_loop_lag_s: float
     event_queue_length: int
+    inference_queue_length: int | None
+    inference_queue_wait_s: float | None
     inference_s: float | None
+    asr_s: float | None = None
+    tts_first_s: float | None = None
+    tts_s: float | None = None
+    barge_in_s: float | None = None
     rss_bytes: int
     cpu_time_s: float
 
@@ -272,6 +279,7 @@ class StopBody(BaseModel):
 
 API_ERRORS: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorBody},
+    401: {"model": ErrorBody},
     404: {"model": ErrorBody},
     409: {"model": ErrorBody},
     422: {"model": ErrorBody},
