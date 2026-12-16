@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
+from typing import Any
 
 from robot_platform.domain.errors import InferenceUnavailable
 from robot_platform.inference.backend import TextBackend
@@ -23,10 +24,9 @@ class _Job:
 
     priority: int
     seq: int
-    prompt: str
-    max_tokens: int
+    work: Callable[[], Any]
     deadline: float
-    future: asyncio.Future[str]
+    future: asyncio.Future[Any]
     enqueued_at: float
 
 
@@ -66,7 +66,25 @@ class Scheduler:
         priority: int,
         deadline: float,
     ) -> str:
-        """Ставит вызов в очередь и ждёт текст, пока не вышел общий бюджет запроса."""
+        """Ставит текстовый вызов модели в общую очередь."""
+        backend = self._backend
+        text = await self.run(
+            lambda: backend.complete(prompt, max_tokens=max_tokens),
+            priority=priority,
+            deadline=deadline,
+        )
+        if not isinstance(text, str):
+            raise InferenceUnavailable("модель вернула не текст")
+        return text
+
+    async def run(
+        self,
+        work: Callable[[], Any],
+        *,
+        priority: int,
+        deadline: float,
+    ) -> Any:
+        """Ставит синхронную работу в единственный слот и ждёт её результат."""
         loop = asyncio.get_running_loop()
         if self._closed:
             raise InferenceUnavailable("планировщик остановлен")
@@ -74,12 +92,11 @@ class Scheduler:
             raise InferenceUnavailable("время планирования истекло")
         if self._waiting + int(self._busy) >= self._queue_size:
             raise InferenceUnavailable("очередь inference переполнена")
-        future: asyncio.Future[str] = loop.create_future()
+        future: asyncio.Future[Any] = loop.create_future()
         job = _Job(
             priority,
             self._seq,
-            prompt,
-            max_tokens,
+            work,
             deadline,
             future,
             time.perf_counter(),
@@ -120,6 +137,17 @@ class Scheduler:
             return False
         return True
 
+    def drop_pending(self, *, priority: int | None = None) -> None:
+        """Снимает ещё не начатые вызовы. Идущий backend доигрывает сам.
+
+        priority оставляет заявки другого приоритета в очереди.
+        """
+        for job in list(self._pending):
+            if priority is not None and job.priority != priority:
+                continue
+            self._abandon(job)
+        self._wake.set()
+
     async def _run(self) -> None:
         """Исполняет по одному вызову, пока процесс не закроет очередь."""
         while True:
@@ -142,7 +170,7 @@ class Scheduler:
         return job
 
     async def _execute(self, job: _Job) -> None:
-        """Держит слот, пока complete не вернётся, даже если ожидающий уже ушёл."""
+        """Держит слот, пока работа не вернётся, даже если ожидающий уже ушёл."""
         if job.future.cancelled() or job.future.done():
             return
         if job.deadline <= asyncio.get_running_loop().time():
@@ -154,11 +182,7 @@ class Scheduler:
         self.inference_queue_wait_s = time.perf_counter() - job.enqueued_at
         self._busy = True
         started = time.perf_counter()
-        work = asyncio.create_task(
-            asyncio.to_thread(
-                partial(self._backend.complete, job.prompt, max_tokens=job.max_tokens)
-            )
-        )
+        work = asyncio.create_task(asyncio.to_thread(job.work))
         try:
             text = await asyncio.shield(work)
         except asyncio.CancelledError:

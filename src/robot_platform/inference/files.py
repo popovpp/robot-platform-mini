@@ -12,3 +12,12 @@ def check_model(path: Path) -> int:
         return 0
     print(f"положите Qwen3-1.7B-Q4_K_M.gguf в каталог {path.parent}")
     return 1
+
+
+def check_present(path: Path, label: str) -> int:
+    """Возвращает 0, если локальный файл или каталог модели уже есть."""
+    if path.exists():
+        print(f"{label} на месте: {path}")
+        return 0
+    print(f"положите {label} в {path}")
+    return 1

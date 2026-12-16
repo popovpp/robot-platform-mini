@@ -71,6 +71,9 @@ class PlanHost(Protocol):
     async def emergency_stop(self) -> StopResult:
         """Ставит latch через Safety и гасит скорость."""
 
+    def announce(self, text: str) -> None:
+        """Принимает фразу завершения. Голос может её произнести."""
+
 
 def validate_fixed_plan(plan: FixedPlan, world: World) -> None:
     """Проверяет сочетание intent, skills реестра и ключей мира."""
@@ -175,13 +178,13 @@ async def run_fixed_plan(
                 action, world, navigation, robot, visits, hooks, host, task
             )
         except _PlanCancelled:
-            return _log_terminal(_finish_cancelled(task, index, visits))
+            return _log_terminal(_finish_cancelled(task, index, visits), host)
         except DomainError as error:
-            return _log_terminal(_finish_failed(task, index, visits, str(error)))
+            return _log_terminal(_finish_failed(task, index, visits, str(error)), host)
         task.steps[index].status = StepStatus.COMPLETED
     task.result = TaskResult(visits=visits)
     task.mark(TaskStatus.COMPLETED, now=datetime.now(UTC))
-    return _log_terminal(task)
+    return _log_terminal(task, host)
 
 
 async def _run_action(
@@ -316,8 +319,20 @@ def _finish_failed(
     return task
 
 
-def _log_terminal(task: Task) -> Task:
-    """Пишет терминальный статус задачи одной строкой."""
+def terminal_notice(status: TaskStatus, error: str | None) -> str:
+    """Собирает фразу завершения. В ответ команды она не входит."""
+    if status is TaskStatus.COMPLETED:
+        return "Task completed."
+    if status is TaskStatus.CANCELLED:
+        return "Task cancelled."
+    if error:
+        return f"Task failed. {error}"
+    return "Task failed."
+
+
+def _log_terminal(task: Task, host: PlanHost | None = None) -> Task:
+    """Пишет терминальный статус и сохраняет фразу завершения в задаче."""
+    task.notice = terminal_notice(task.status, task.error)
     log_json(
         "application",
         "task terminal",
@@ -325,6 +340,8 @@ def _log_terminal(task: Task) -> Task:
         status=task.status.value,
         error=task.error,
     )
+    if host is not None:
+        host.announce(task.notice)
     return task
 
 

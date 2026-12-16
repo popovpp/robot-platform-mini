@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from robot_platform.voice.session import VoiceSession
 
 from robot_platform.adapters.simulator_adapter import SimulatorAdapter
 from robot_platform.agent.planner import TextPlanner
@@ -41,6 +45,7 @@ class ManualStack:
     scheduler: Scheduler | None = None
     manager: ModelManager | None = None
     model_ready: bool = True
+    voice: VoiceSession | None = None
 
 
 def build_manual_stack(

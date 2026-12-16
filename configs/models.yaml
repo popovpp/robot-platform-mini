@@ -1,12 +1,40 @@
 llm:
+  # Локальный GGUF. Сеть при старте не открывается.
   model_path: models/llm/Qwen3-1.7B-Q4_K_M.gguf
+  # Потоки вычисления llama.cpp.
   n_threads: 4
+  # Размер контекста в токенах.
   n_ctx: 2048
+  # Размер батча prompt в токенах.
   n_batch: 512
+  # Слои на GPU. 0 оставляет модель на CPU.
   n_gpu_layers: 0
+  # Предел токенов одного ответа планировщика.
   plan_max_tokens: 384
+  # Предел токенов фразы оператору. Сейчас фразу пишет приложение, не модель.
   response_max_tokens: 96
 scheduler:
+  # Число одновременных вызовов модели. Срез требует 1.
   max_concurrent_inference: 1
+  # Сколько вызовов держат слот вместе с уже идущим. При 10 один выполняется и девять ждут.
   queue_size: 10
-  request_timeout_s: 25
+  # Общий срок планировщика на генерации одного текстового запроса.
+  request_timeout_s: 60
+asr:
+  # Каталог локального Whisper в формате CTranslate2.
+  model_path: models/asr/whisper-tiny
+  # Устройство распознавания.
+  device: cpu
+  # Тип весов faster-whisper.
+  compute_type: int8
+  # Потоки распознавания.
+  cpu_threads: 2
+  # Ширина луча декодера.
+  beam_size: 1
+  # Язык распознавания.
+  language: en
+tts:
+  # Файл голоса Piper.
+  model_path: models/tts/en/en_US-lessac-medium.onnx
+  # JSON с частотой и параметрами этого голоса.
+  config_path: models/tts/en/en_US-lessac-medium.onnx.json

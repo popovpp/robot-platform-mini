@@ -143,6 +143,7 @@ class TaskBody(BaseModel):
     steps: list[StepBody]
     result: TaskResultBody
     error: str | None
+    notice: str | None = None
     report: TaskReportBody
 
 
@@ -234,7 +235,7 @@ class WorldBody(BaseModel):
 
 
 class MetricsBody(BaseModel):
-    """Снимок метрик среза. Голосовых latency здесь нет."""
+    """Снимок метрик. Голосовые поля пустые, пока гарнитура не работает."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -247,6 +248,10 @@ class MetricsBody(BaseModel):
     inference_queue_length: int | None
     inference_queue_wait_s: float | None
     inference_s: float | None
+    asr_s: float | None = None
+    tts_first_s: float | None = None
+    tts_s: float | None = None
+    barge_in_s: float | None = None
     rss_bytes: int
     cpu_time_s: float
 

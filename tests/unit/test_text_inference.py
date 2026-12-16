@@ -79,7 +79,7 @@ class SlowBackend:
 
 
 def test_models_yaml_matches_the_text_profile() -> None:
-    """Рабочий models.yaml хранит лимиты среза и не требует ASR."""
+    """Рабочий models.yaml хранит лимиты среза и пути голоса."""
     config = load_models_config(ROOT / "configs" / "models.yaml")
     assert config.llm.model_path == "models/llm/Qwen3-1.7B-Q4_K_M.gguf"
     assert config.llm.n_threads == 4
@@ -90,9 +90,14 @@ def test_models_yaml_matches_the_text_profile() -> None:
     assert config.llm.response_max_tokens == 96
     assert config.scheduler.max_concurrent_inference == 1
     assert config.scheduler.queue_size == 10
-    assert config.scheduler.request_timeout_s == 25
-    assert config.asr is None
-    assert config.tts is None
+    assert config.scheduler.request_timeout_s == 60
+    assert config.asr is not None
+    assert config.asr.model_path == "models/asr/whisper-tiny"
+    assert config.asr.cpu_threads == 2
+    assert config.asr.beam_size == 1
+    assert config.asr.language == "en"
+    assert config.tts is not None
+    assert config.tts.model_path == "models/tts/en/en_US-lessac-medium.onnx"
 
 
 def test_missing_model_does_not_call_the_factory(tmp_path: Path) -> None:
@@ -259,6 +264,58 @@ def test_higher_priority_runs_before_the_earlier_lower_one() -> None:
         await low
         assert backend.prompts[1] == "high"
         assert backend.prompts[2] == "low"
+        await scheduler.shutdown(1)
+
+    asyncio.run(run())
+
+
+def test_drop_pending_cancels_only_queued_jobs() -> None:
+    """Barge-in снимает очередь. Идущий backend доигрывает."""
+
+    async def run() -> None:
+        backend = HoldBackend("ok")
+        scheduler = _scheduler(backend, queue_size=10)
+        scheduler.start()
+        deadline = asyncio.get_running_loop().time() + 5
+        first = asyncio.create_task(_submit(scheduler, "hold", deadline))
+        await asyncio.to_thread(backend.entered.wait)
+        waiting = asyncio.create_task(_submit(scheduler, "wait", deadline))
+        await asyncio.sleep(0.05)
+        assert scheduler.inference_queue_length == 1
+        scheduler.drop_pending()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert scheduler.inference_queue_length == 0
+        backend.release.set()
+        assert await first == "ok"
+        assert backend.started == 1
+        await scheduler.shutdown(1)
+
+    asyncio.run(run())
+
+
+def test_drop_pending_can_keep_another_priority() -> None:
+    """Снятие распознаваний оставляет ждущий план в очереди."""
+
+    async def run() -> None:
+        backend = HoldBackend("ok")
+        scheduler = _scheduler(backend, queue_size=10)
+        scheduler.start()
+        deadline = asyncio.get_running_loop().time() + 5
+        first = asyncio.create_task(_submit(scheduler, "hold", deadline))
+        await asyncio.to_thread(backend.entered.wait)
+        waiting_asr = asyncio.create_task(
+            scheduler.run(lambda: "asr", priority=PRIORITY_ASR, deadline=deadline)
+        )
+        waiting_plan = asyncio.create_task(_submit(scheduler, "plan", deadline))
+        await asyncio.sleep(0.05)
+        scheduler.drop_pending(priority=PRIORITY_ASR)
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_asr
+        assert scheduler.inference_queue_length == 1
+        backend.release.set()
+        assert await first == "ok"
+        assert await waiting_plan == "ok"
         await scheduler.shutdown(1)
 
     asyncio.run(run())

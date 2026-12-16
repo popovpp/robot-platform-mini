@@ -27,7 +27,7 @@ class LlamaBackend:
             n_threads=llm.n_threads,
             n_batch=llm.n_batch,
             n_gpu_layers=llm.n_gpu_layers,
-            verbose=True,
+            verbose=False,
         )
 
     def complete(self, prompt: str, *, max_tokens: int) -> str:
@@ -57,15 +57,6 @@ class LlamaBackend:
         # message = choice.get("message", {})
         # content = message.get("content")
 
-        inference_time = time.perf_counter() - started
-
-        # Временная диагностика.
-        print("\n--- LLM diagnostics ---")
-        print(f"Prompt characters: {len(prompt)}")
-        print(f"Inference wall time: {inference_time:.2f}s")
-        print(f"Usage: {result.get('usage')}")
-        print(f"Finish reason: {choice.get('finish_reason')}")
-
         content: Any = result["choices"][0]["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise DomainError(
@@ -73,6 +64,18 @@ class LlamaBackend:
                 f"finish_reason={choice.get('finish_reason')}, "
                 f"usage={result.get('usage')}"
             )
+
+        inference_time = time.perf_counter() - started
+
+        # Временная диагностика.
+        print("\n--- LLM diagnostics ---")
+        print(f"Prompt characters: {len(prompt)}")
+        print(f"Command: {prompt.rsplit('Command:', 1)[-1].strip().splitlines()[0]}")
+        print(f"Response: {content}")
+        print(f"Inference wall time: {inference_time:.2f}s")
+        print(f"Usage: {result.get('usage')}")
+        print(f"Finish reason: {choice.get('finish_reason')}")
+
         return content
 
     def warmup(self) -> None:

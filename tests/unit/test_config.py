@@ -24,6 +24,7 @@ def test_app_yaml_loads_core_profile() -> None:
     assert config.api.port == 8000
     assert config.shutdown_budget_s == 10
     assert config.configs.world == "configs/worlds/construction_site.json"
+    assert config.configs.voice == "configs/voice.yaml"
 
 
 def test_unknown_profile_is_rejected(tmp_path: Path) -> None:
@@ -116,5 +117,5 @@ scheduler:
 def test_cli_profile_overrides_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Аргумент --profile важнее переменной окружения."""
     monkeypatch.setenv("ROBOT_PLATFORM_PROFILE", "core")
-
-    assert main(["--config", str(APP_YAML), "--profile", "voice"]) == 2
+    config = load_config(APP_YAML, profile=Profile.VOICE)
+    assert config.profile is Profile.VOICE

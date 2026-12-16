@@ -60,6 +60,7 @@ from robot_platform.composition import ManualStack
 from robot_platform.domain.errors import DomainError
 from robot_platform.domain.geometry import Pose
 from robot_platform.domain.task import Task, TaskStatus
+from robot_platform.voice.session import startup_line
 
 _MAP = Path(__file__).resolve().parent / "static" / "map.html"
 _ROBOT = "inspection_robot_01"
@@ -119,8 +120,15 @@ def create_app(
         runtime.ready = stack.model_ready
         if stack.scheduler is not None:
             stack.scheduler.start()
+        if stack.voice is not None:
+            await stack.voice.open()
+        plan = None
         if stack.planner is not None:
-            await stack.planner.warm_up()
+            plan = await stack.planner.warm_up()
+        if stack.voice is not None:
+            line = startup_line(plan)
+            if line is not None:
+                await stack.voice.speak(line)
         stop = asyncio.Event()
         pace_task = asyncio.create_task(run_pacing(stack, stop))
         try:
@@ -130,6 +138,8 @@ def create_app(
             runtime.ready = False
             stack.gate.pacing = False
             stop.set()
+            if stack.voice is not None:
+                await stack.voice.close()
             await _stop_drive(runtime)
             stack.gate.wake_all()
             if not pace_task.done():
@@ -434,6 +444,7 @@ def _router() -> APIRouter:
         inference_queue_wait_s = (
             None if scheduler is None else scheduler.inference_queue_wait_s
         )
+        voice = stack.voice if stack.voice is not None and stack.voice.enabled else None
         current = stack.application.task
         active = None
         if current is not None and current.status not in {
@@ -453,6 +464,10 @@ def _router() -> APIRouter:
             inference_queue_length=inference_queue_length,
             inference_queue_wait_s=inference_queue_wait_s,
             inference_s=inference_s,
+            asr_s=None if voice is None else voice.asr_s,
+            tts_first_s=None if voice is None else voice.tts_first_s,
+            tts_s=None if voice is None else voice.tts_s,
+            barge_in_s=None if voice is None else voice.barge_in_s,
             rss_bytes=rss_bytes,
             cpu_time_s=cpu_time_s,
         )

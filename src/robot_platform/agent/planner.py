@@ -28,122 +28,8 @@ _PLACEHOLDER = {
     "task_id": "<id>",
 }
 
-
-class PlanInvalid(DomainError):
-    """Ответ модели не разобран или не прошёл валидатор."""
-
-
-class TextPlanner:
-    """Собирает план из текста. Готовое поле plan сюда не попадает."""
-
-    def __init__(
-        self,
-        scheduler: Scheduler,
-        world: World,
-        *,
-        max_tokens: int,
-        timeout_s: float,
-        max_actions: int = _MAX_ACTIONS,
-    ) -> None:
-        """Запоминает очередь, мир и бюджет обеих генераций вместе."""
-        self._scheduler = scheduler
-        self._world = world
-        self._max_tokens = max_tokens
-        self._timeout_s = timeout_s
-        self._max_actions = max_actions
-
-    async def plan(self, text: str) -> dict[str, Any]:
-        """Возвращает словарь плана. Две неудачи поднимают PlanRejected."""
-        self._scheduler.start()
-        deadline = asyncio.get_running_loop().time() + self._timeout_s
-        raw = await self._scheduler.submit(
-            _request_prompt(text, self._world),
-            max_tokens=self._max_tokens,
-            priority=PRIORITY_LLM,
-            deadline=deadline,
-        )
-        if _declared_intent(raw) == "INITIALIZE":
-            try:
-                return self._accept(raw)
-            except PlanInvalid as exc:
-                log_json("agent", "план INITIALIZE отклонён", error=str(exc))
-                raise PlanRejected("План не прошёл проверку.") from exc
-        try:
-            return self._accept(raw)
-        except PlanInvalid as first:
-            repaired = await self._scheduler.submit(
-                _repair_prompt(text, raw, str(first)),
-                max_tokens=self._max_tokens,
-                priority=PRIORITY_LLM,
-                deadline=deadline,
-            )
-            try:
-                return self._accept(repaired)
-            except PlanInvalid as second:
-                log_json(
-                    "agent",
-                    "план отклонён после двух генераций",
-                    error=str(second),
-                )
-                raise PlanRejected("План не прошёл проверку.") from second
-
-    async def warm_up(self) -> None:
-        """Один запрос «Warm up» заполняет KV-кэш. Задачу не создаёт.
-
-        Ошибка прогрева наружу не поднимается: сервер остаётся доступен.
-        """
-        try:
-            await self.plan(WARMUP_COMMAND)
-        except (PlanRejected, InferenceUnavailable) as exc:
-            log_json("agent", "прогрев модели не удался", error=type(exc).__name__)
-
-    def _accept(self, raw: str) -> dict[str, Any]:
-        """Проверяет один JSON. Ошибка содержит skills и ключи мира."""
-        try:
-            payload = extract_json_object(raw)
-            plan = parse_fixed_plan(payload)
-            validate_fixed_plan(plan, self._world)
-            if len(plan.actions) > self._max_actions:
-                raise DomainError(f"plan has more than {self._max_actions} actions")
-        except (ValidationError, DomainError) as exc:
-            if isinstance(exc, (InferenceUnavailable, PlanRejected, PlanInvalid)):
-                raise
-            raise PlanInvalid(_explain(exc, self._world)) from exc
-        return payload
-
-
-def extract_json_object(text: str) -> Any:
-    """Берёт один JSON-объект. Единственное markdown-ограждение снимает."""
-    stripped = text.strip()
-    fenced = _FENCE.fullmatch(stripped)
-    if fenced is not None:
-        stripped = fenced.group(1).strip()
-    try:
-        value = json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        raise DomainError(f"response is not a single JSON object: {exc.msg}") from exc
-    if not isinstance(value, dict):
-        raise DomainError("response is not a JSON object")
-    return value
-
-
-def _declared_intent(raw: str) -> str | None:
-    """Возвращает intent, если ответ — один JSON-объект. Иначе None."""
-    try:
-        payload = extract_json_object(raw)
-    except DomainError:
-        return None
-    intent = payload.get("intent")
-    if isinstance(intent, str):
-        return intent
-    return None
-
-
-def _request_prompt(text: str, world: World) -> str:
-    """Собирает первый промпт: схема, реестр, выбор intent и команда."""
-    return (
-        # f"Command: {text} "
-        """
+MAIN_PROMPT = (
+    """
 ACTION EXTRACTION RULES:
 
 Extract only actions explicitly requested by the user.
@@ -232,13 +118,15 @@ Output:
 - Return exactly one JSON object.
 - Do not add explanations or questions outside the JSON.  
 """
-        "Fields: intent, actions, clarification_question. "
-        "intent is one of ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN. "
-        "Each action has skill and parameters. "
-        f"{_catalog(world)}\n"
-        f"{_parameter_templates()}\n"
-        f"Command: {text}"
-    )
+    "Fields: intent, actions, clarification_question. "
+    "intent is one of ACTION, STOP, INITIALIZE, CLARIFICATION, UNKNOWN. "
+    "Each action has skill and parameters. "
+)
+
+
+def _request_prompt(text: str, world: World) -> str:
+    """Собирает первый промпт: схема, реестр, выбор intent и команда."""
+    return f"{MAIN_PROMPT}{_catalog(world)}\n{_parameter_templates()}\nCommand: {text}"
 
 
 def _repair_prompt(text: str, rejected: str, error: str) -> str:
@@ -251,6 +139,118 @@ def _repair_prompt(text: str, rejected: str, error: str) -> str:
         f"{_expected_keys(rejected)}\n"
         "Return one new JSON plan object and nothing else."
     )
+
+
+class PlanInvalid(DomainError):
+    """Ответ модели не разобран или не прошёл валидатор."""
+
+
+class TextPlanner:
+    """Собирает план из текста. Готовое поле plan сюда не попадает."""
+
+    def __init__(
+        self,
+        scheduler: Scheduler,
+        world: World,
+        *,
+        max_tokens: int,
+        timeout_s: float,
+        max_actions: int = _MAX_ACTIONS,
+    ) -> None:
+        """Запоминает очередь, мир и бюджет обеих генераций вместе."""
+        self._scheduler = scheduler
+        self._world = world
+        self._max_tokens = max_tokens
+        self._timeout_s = timeout_s
+        self._max_actions = max_actions
+
+    async def plan(self, text: str) -> dict[str, Any]:
+        """Возвращает словарь плана. Две неудачи поднимают PlanRejected."""
+        self._scheduler.start()
+        deadline = asyncio.get_running_loop().time() + self._timeout_s
+        raw = await self._scheduler.submit(
+            _request_prompt(text, self._world),
+            max_tokens=self._max_tokens,
+            priority=PRIORITY_LLM,
+            deadline=deadline,
+        )
+        if _declared_intent(raw) == "INITIALIZE":
+            try:
+                return self._accept(raw)
+            except PlanInvalid as exc:
+                log_json("agent", "план INITIALIZE отклонён", error=str(exc))
+                raise PlanRejected("План не прошёл проверку.") from exc
+        try:
+            return self._accept(raw)
+        except PlanInvalid as first:
+            repaired = await self._scheduler.submit(
+                _repair_prompt(text, raw, str(first)),
+                max_tokens=self._max_tokens,
+                priority=PRIORITY_LLM,
+                deadline=deadline,
+            )
+            try:
+                return self._accept(repaired)
+            except PlanInvalid as second:
+                log_json(
+                    "agent",
+                    "план отклонён после двух генераций",
+                    error=str(second),
+                )
+                raise PlanRejected("План не прошёл проверку.") from second
+
+    async def warm_up(self) -> dict[str, Any] | None:
+        """Один запрос «Warm up» заполняет KV-кэш. Задачу не создаёт.
+
+        Ошибка прогрева наружу не поднимается: сервер остаётся доступен.
+        None значит, что фразу прогрева произносить не нужно.
+        """
+        try:
+            return await self.plan(WARMUP_COMMAND)
+        except (PlanRejected, InferenceUnavailable) as exc:
+            log_json("agent", "прогрев модели не удался", error=type(exc).__name__)
+            return None
+
+    def _accept(self, raw: str) -> dict[str, Any]:
+        """Проверяет один JSON. Ошибка содержит skills и ключи мира."""
+        try:
+            payload = extract_json_object(raw)
+            plan = parse_fixed_plan(payload)
+            validate_fixed_plan(plan, self._world)
+            if len(plan.actions) > self._max_actions:
+                raise DomainError(f"plan has more than {self._max_actions} actions")
+        except (ValidationError, DomainError) as exc:
+            if isinstance(exc, (InferenceUnavailable, PlanRejected, PlanInvalid)):
+                raise
+            raise PlanInvalid(_explain(exc, self._world)) from exc
+        return payload
+
+
+def extract_json_object(text: str) -> Any:
+    """Берёт один JSON-объект. Единственное markdown-ограждение снимает."""
+    stripped = text.strip()
+    fenced = _FENCE.fullmatch(stripped)
+    if fenced is not None:
+        stripped = fenced.group(1).strip()
+    try:
+        value = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise DomainError(f"response is not a single JSON object: {exc.msg}") from exc
+    if not isinstance(value, dict):
+        raise DomainError("response is not a JSON object")
+    return value
+
+
+def _declared_intent(raw: str) -> str | None:
+    """Возвращает intent, если ответ — один JSON-объект. Иначе None."""
+    try:
+        payload = extract_json_object(raw)
+    except DomainError:
+        return None
+    intent = payload.get("intent")
+    if isinstance(intent, str):
+        return intent
+    return None
 
 
 def _parameter_templates() -> str:

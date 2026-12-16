@@ -73,7 +73,7 @@ def test_second_prompt_carries_the_validator_error() -> None:
     async def run() -> dict[str, object]:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            return await planner.plan("осмотри точку рядом с базой")
+            return await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
 
@@ -85,7 +85,7 @@ def test_second_prompt_carries_the_validator_error() -> None:
     assert "unknown skill inspect_wing" in repair
     assert "Allowed skills:" in repair
     assert "near_base" in repair
-    assert "осмотри точку рядом с базой" in repair
+    assert "Navigate to near base and return to base." in repair
     assert "Return one JSON object" not in repair
     assert "Parameter templates:" in repair
     assert '{"area_id": "<area>"}' in repair
@@ -178,7 +178,7 @@ def test_unknown_intent_is_repaired_like_a_validation_error() -> None:
     async def run() -> dict[str, object]:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            return await planner.plan("абракадабра")
+            return await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
 
@@ -297,7 +297,7 @@ def test_markdown_fence_is_accepted_once() -> None:
     async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            payload = await planner.plan("к точке")
+            payload = await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
         assert payload == _HOP
@@ -324,7 +324,7 @@ def test_seventh_action_is_rejected_and_can_be_repaired() -> None:
     async def run() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         try:
-            payload = await planner.plan("слишком длинный маршрут")
+            payload = await planner.plan("Navigate to near base and return to base.")
         finally:
             await scheduler.shutdown(1)
         assert payload == _HOP
@@ -381,7 +381,12 @@ def test_latch_during_inference_does_not_register_motion() -> None:
         planner, scheduler = _planner(backend, timeout_s=5)
         wired = _with_planner(stack, planner, scheduler)
         job = asyncio.create_task(
-            accept_command(wired, text="поехали", plan=None, request_id=None)
+            accept_command(
+                wired,
+                text="Navigate to near base and return to base.",
+                plan=None,
+                request_id=None,
+            )
         )
         await asyncio.to_thread(backend.entered.wait)
         started = time.monotonic()

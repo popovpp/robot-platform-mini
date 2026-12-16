@@ -61,6 +61,7 @@ def test_registry_lists_the_slice_skills() -> None:
         "get_task_status",
         "cancel_current_task",
         "warm_up",
+        "repeat",
     }
 
 
@@ -88,7 +89,7 @@ def test_clarification_returns_the_question_without_a_task() -> None:
         )
         assert accepted.task is None
         assert accepted.clarification_question == "куда ехать?"
-        assert accepted.response == "Уточняющий вопрос"
+        assert accepted.response == "Clarifying question."
         assert stack.application.tasks == []
 
     asyncio.run(run())
@@ -109,7 +110,7 @@ def test_initialize_does_not_start_a_task() -> None:
             description="Warm up",
         )
         assert accepted.task is None
-        assert accepted.response == "Прогрев модели"
+        assert accepted.response == "Warming up the model."
         assert stack.application.tasks == []
         assert stack.safety.latched is False
 
@@ -141,7 +142,7 @@ def test_explicit_stop_latches_without_a_task() -> None:
             description="стоп",
         )
         assert accepted.task is None
-        assert accepted.response == "Немедленная остановка"
+        assert accepted.response == "Immediate stop."
         assert stack.application.tasks == []
         assert stack.safety.latched
         state = await stack.adapter.get_state()

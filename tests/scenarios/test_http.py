@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from robot_platform.api.app import create_app
 from robot_platform.composition import build_manual_stack
@@ -24,6 +23,18 @@ PLAN = json.loads(
 HOP = json.loads(
     (ROOT / "configs" / "plans" / "hop_and_return.json").read_text(encoding="utf-8")
 )
+
+
+class _HttpBody(Protocol):
+    """Ответ TestClient. starlette может отдать httpx или httpx2."""
+
+    status_code: int
+
+    def json(self) -> Any:
+        """Тело ответа."""
+        ...
+
+
 WING = [
     "eastern_entrance",
     "eastern_waypoint_1",
@@ -128,7 +139,7 @@ def test_routes_statuses_and_error_shape() -> None:
             200,
         )
         assert clarification["clarification_question"] == "Which wing?"
-        assert clarification["response"] == "Уточняющий вопрос"
+        assert clarification["response"] == "Clarifying question."
         assert clarification["task_id"] is None
         _assert_error(
             client.post(
@@ -253,6 +264,8 @@ def test_routes_statuses_and_error_shape() -> None:
         assert metrics["inference_s"] is None
         assert metrics["inference_queue_length"] is None
         assert metrics["inference_queue_wait_s"] is None
+        assert metrics["asr_s"] is None
+        assert metrics["tts_s"] is None
         assert metrics["latched"] is True
         assert metrics["rss_bytes"] > 0
         assert metrics["cpu_time_s"] >= 0
@@ -615,7 +628,7 @@ def _command(plan: dict[str, object]) -> dict[str, object]:
     }
 
 
-def _assert_ok(response: Response, status: int) -> dict[str, Any]:
+def _assert_ok(response: _HttpBody, status: int) -> dict[str, Any]:
     """Проверяет успешный статус и возвращает JSON-объект."""
     assert response.status_code == status
     body = response.json()
@@ -623,7 +636,7 @@ def _assert_ok(response: Response, status: int) -> dict[str, Any]:
     return body
 
 
-def _assert_error(response: Response, status: int, code: str) -> None:
+def _assert_error(response: _HttpBody, status: int, code: str) -> None:
     """Проверяет статус и четыре поля тела ошибки."""
     assert response.status_code == status
     body = response.json()

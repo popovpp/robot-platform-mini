@@ -93,6 +93,7 @@ class Task(BaseModel):
     steps: list[StepRecord]
     result: TaskResult = Field(default_factory=TaskResult)
     error: str | None = None
+    notice: str | None = None
 
     def mark(
         self, status: TaskStatus, *, now: datetime, error: str | None = None

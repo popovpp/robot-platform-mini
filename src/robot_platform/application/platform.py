@@ -44,10 +44,10 @@ from robot_platform.safety.guard import SafetyGuard
 _TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}
 
 _RESPONSE = {
-    Intent.ACTION: "Задача принята.",
-    Intent.CLARIFICATION: "Уточняющий вопрос",
-    Intent.STOP: "Немедленная остановка",
-    Intent.INITIALIZE: "Прогрев модели",
+    Intent.ACTION: "Task accepted.",
+    Intent.CLARIFICATION: "Clarifying question.",
+    Intent.STOP: "Immediate stop.",
+    Intent.INITIALIZE: "Warming up the model.",
 }
 
 
@@ -59,6 +59,16 @@ class AcceptedCommand:
     intent: str
     clarification_question: str | None
     response: str | None = None
+
+
+def spoken_for(accepted: AcceptedCommand) -> str:
+    """Текст, который произносит гарнитура. Уточнение говорит сам вопрос."""
+    if (
+        accepted.intent == Intent.CLARIFICATION.value
+        and accepted.clarification_question
+    ):
+        return accepted.clarification_question
+    return accepted.response or ""
 
 
 def _accepted(plan: FixedPlan, task: Task | None = None) -> AcceptedCommand:
@@ -90,6 +100,7 @@ class Application:
         self._on_tick: Callable[[], None] | None = None
         self._on_visit: Callable[[str], None] | None = None
         self._drive: asyncio.Task[Task | None] | None = None
+        self._announce: Callable[[str], None] | None = None
 
     async def submit_command(
         self,
@@ -131,6 +142,7 @@ class Application:
         request_id: UUID | None = None,
         before_motion: Callable[[], None] | None = None,
         on_visit: Callable[[str], None] | None = None,
+        source: TaskSource = TaskSource.API,
     ) -> AcceptedCommand:
         """Принимает план и для ACTION возвращает задачу до приезда.
 
@@ -169,7 +181,7 @@ class Application:
                 hooks=self,
                 host=self,
                 description=description,
-                source=TaskSource.API,
+                source=source,
                 request_id=request_id,
             )
         )
@@ -290,6 +302,11 @@ class Application:
         if self._on_visit is not None:
             self._on_visit(waypoint_id)
 
+    def announce(self, text: str) -> None:
+        """Передаёт фразу завершения голосу, если сессия её слушает."""
+        if self._announce is not None:
+            self._announce(text)
+
     def bind_new_task(self, task: Task) -> None:
         """Кладёт задачу в журнал до первого tick, чтобы второй ACTION увидел занятость."""
         self.task = task
@@ -317,12 +334,13 @@ class Application:
         try:
             result = await self._navigation.wait_navigation_result(command_id)
         except DomainError as error:
-            return _log_terminal(_finish_failed(task, 0, [], str(error)))
+            return _log_terminal(_finish_failed(task, 0, [], str(error)), self)
         if result.status is NavigationStatus.CANCELLED:
-            return _log_terminal(_finish_cancelled(task, 0, []))
+            return _log_terminal(_finish_cancelled(task, 0, []), self)
         if result.status is not NavigationStatus.COMPLETED:
             return _log_terminal(
-                _finish_failed(task, 0, [], result.error_code or "NAVIGATION_FAILED")
+                _finish_failed(task, 0, [], result.error_code or "NAVIGATION_FAILED"),
+                self,
             )
         visits: list[VisitRecord] = []
         if waypoint_id is not None:
@@ -331,7 +349,7 @@ class Application:
         task.steps[0].status = StepStatus.COMPLETED
         task.result = TaskResult(visits=visits)
         task.mark(TaskStatus.COMPLETED, now=datetime.now(UTC))
-        return _log_terminal(task)
+        return _log_terminal(task, self)
 
     def _busy(self) -> bool:
         """Движение занято, пока задача ещё не в терминальном статусе."""
